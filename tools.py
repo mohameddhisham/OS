@@ -151,12 +151,23 @@ def clean_phone_last10(series):
 
 
 def find_phone_column(df):
-    normalized = {str(c).strip().upper(): c for c in df.columns}
-    for name in ["PHONE", "PHONE_NUMBER", "MOBILE PHONE", "MOBILE_PHONE", "MOBILE", "TEL", "TELEPHONE", "NUMBER", "PHONE NUMBER"]:
+    cols = df.columns if hasattr(df, "columns") else df
+    normalized = {str(c).strip().upper(): c for c in cols}
+    for name in [
+        "PHONE", "PHONE_NUMBER", "MOBILE PHONE", "MOBILE_PHONE", "MOBILE",
+        "TEL", "TELEPHONE", "NUMBER", "PHONE NUMBER", "CELL", "CELL PHONE",
+        "CELL_PHONE", "PHONE 1", "PHONE1", "PRIMARY PHONE"
+    ]:
         if name in normalized:
             return normalized[name]
-    print(f"Warning: No recognized phone column found. Using first column: {df.columns[0]}")
-    return df.columns[0]
+    # Substring match if exact match fails
+    for name in ["PHONE", "MOBILE", "CELL"]:
+        for col_norm, original_col in normalized.items():
+            if name in col_norm:
+                return original_col
+    first_col = cols[0]
+    print(f"Warning: No recognized phone column found. Using first column: {first_col}")
+    return first_col
 
 
 CHUNK_ROWS = 100_000
@@ -413,12 +424,14 @@ def run_remove(a, out):
 
         try:
             if preloaded is not None:
-                df = preloaded.copy()
+                header = preloaded.head(0)
             else:
-                df = read_file(f, dtype=str)
+                try:
+                    header = table_header(f)
+                except Exception:
+                    header = read_file(f, nrows=0, dtype=str)
             
-            header = df.columns
-            phone_col = find_phone_column(df)
+            phone_col = find_phone_column(header)
             list_dir = out / lname
             split_dir = list_dir / "Split"
             split_dir.mkdir(parents=True, exist_ok=True)
@@ -431,13 +444,15 @@ def run_remove(a, out):
             state_missing = False
             
             # Check if input file has a status column for DNC tracking
-            col_map = {str(c).strip().lower(): c for c in header.columns}
+            header_cols = header.columns if hasattr(header, "columns") else header
+            col_map = {str(c).strip().lower(): c for c in header_cols}
             status_col = col_map.get("status", None)
             if status_col:
                 print(f" -> Found status column: {status_col} - will track DNC records")
             
             print(" -> Removing matches (in chunks)...")
-            for chunk in iter_table(f, chunk_rows=CHUNK_ROWS) if preloaded is None else [df]:
+            chunks = [preloaded] if preloaded is not None else iter_table(f, chunk_rows=CHUNK_ROWS)
+            for chunk in chunks:
                 clean = clean_phone_last10(chunk[phone_col])
                 is_match = clean.isin(exclude).reindex(chunk.index, fill_value=False)
                 removed, kept = chunk[is_match], chunk[~is_match]
@@ -467,8 +482,12 @@ def run_remove(a, out):
                     written[file_name] = written.get(file_name, 0) + len(grp)
 
             if not wrote_kept:  # empty input
-                header.to_csv(nodup_path, index=False)
-                header.to_csv(removed_path, index=False)
+                if hasattr(header, "to_csv"):
+                    header.to_csv(nodup_path, index=False)
+                    header.to_csv(removed_path, index=False)
+                else:
+                    pd.DataFrame(columns=header).to_csv(nodup_path, index=False)
+                    pd.DataFrame(columns=header).to_csv(removed_path, index=False)
 
             print(f"Records kept: {kept_n:,}")
             print(f"Records removed: {removed_n:,}")

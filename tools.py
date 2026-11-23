@@ -410,12 +410,13 @@ def run_remove(a, out):
         print(f" -> Combined {len(parts)} file(s): {len(combined_df):,} records")
         jobs = [(None, combined_df, "COMBINED")]
     else:
-        jobs = [(f, None, safe_name(f.name)) for f in files]
+        jobs = [(f, None, safe_name(Path(f.name).stem)) for f in files]
 
     ok_n = fail_n = 0
-    totals = {"kept": 0, "removed": 0}
+    totals = {"kept": 0, "removed": 0, "pa": 0}
     all_new_dnc_phones = set()
     all_file_stats = []
+    all_pa_frames = []
 
     for f, preloaded, lname in jobs:
         print(f"\n{'=' * 60}")
@@ -438,8 +439,9 @@ def run_remove(a, out):
             
             nodup_path = list_dir / f"{lname}_nodup.csv"
             removed_path = list_dir / f"{lname}_removed.csv"
-            kept_n = removed_n = 0
-            wrote_kept = wrote_removed = False
+            pa_path = list_dir / f"{lname}_PA.csv"
+            kept_n = removed_n = pa_n = 0
+            wrote_kept = wrote_removed = wrote_pa = False
             written = {}
             state_missing = False
             
@@ -450,17 +452,22 @@ def run_remove(a, out):
             if status_col:
                 print(f" -> Found status column: {status_col} - will track DNC records")
             
-            print(" -> Removing matches (in chunks)...")
+            # Find state column for PA bad state separation and splitting
+            state_col = None
+            for c in header_cols:
+                if str(c).strip().upper() in ("STATE", "ST", "PROVINCE"):
+                    state_col = c
+                    break
+
+            print(" -> Removing matches and separating PA records (in chunks)...")
             chunks = [preloaded] if preloaded is not None else iter_table(f, chunk_rows=CHUNK_ROWS)
             for chunk in chunks:
                 clean = clean_phone_last10(chunk[phone_col])
                 is_match = clean.isin(exclude).reindex(chunk.index, fill_value=False)
                 removed, kept = chunk[is_match], chunk[~is_match]
                 removed_n += len(removed)
-                kept_n += len(kept)
                 removed.to_csv(removed_path, mode="a", header=not wrote_removed, index=False)
-                kept.to_csv(nodup_path, mode="a", header=not wrote_kept, index=False)
-                wrote_removed = wrote_kept = True
+                wrote_removed = True
 
                 # Track DNC records from input file if status column exists
                 if status_col:
@@ -469,17 +476,46 @@ def run_remove(a, out):
                         dnc_clean = clean_phone_last10(dnc_records[phone_col])
                         all_new_dnc_phones.update(dnc_clean.tolist())
 
-                part = kept.copy()
-                part.columns = part.columns.astype(str).str.strip().str.upper()
-                if "STATE" not in part.columns:
+                # Separate PA (bad state) from kept records
+                matched_scol = state_col
+                if matched_scol is None or matched_scol not in kept.columns:
+                    for c in kept.columns:
+                        if str(c).strip().upper() in ("STATE", "ST", "PROVINCE"):
+                            matched_scol = c
+                            break
+
+                if matched_scol is not None and matched_scol in kept.columns:
+                    state_vals = kept[matched_scol].fillna("UNKNOWN").astype(str).str.strip().str.upper()
+                    is_pa = state_vals == "PA"
+                    pa_chunk = kept[is_pa]
+                    kept_clean = kept[~is_pa]
+                else:
+                    pa_chunk = kept.iloc[0:0]
+                    kept_clean = kept
                     state_missing = True
-                    continue
-                part["STATE"] = part["STATE"].fillna("UNKNOWN").astype(str).str.strip().str.upper()
-                for state, grp in part.groupby("STATE", sort=False):
-                    clean_state = "".join(ch for ch in str(state) if ch.isalnum()) or "UNKNOWN"
-                    file_name = name_format.format(clean_state)
-                    grp.to_csv(split_dir / file_name, mode="a", header=file_name not in written, index=False)
-                    written[file_name] = written.get(file_name, 0) + len(grp)
+
+                kept_n += len(kept_clean)
+                pa_n += len(pa_chunk)
+
+                # Save kept records (without PA) to nodup combine file
+                kept_clean.to_csv(nodup_path, mode="a", header=not wrote_kept, index=False)
+                wrote_kept = True
+
+                # Save PA records to separate PA file
+                if not pa_chunk.empty:
+                    pa_chunk.to_csv(pa_path, mode="a", header=not wrote_pa, index=False)
+                    wrote_pa = True
+
+                # Split remaining records (no PA) by state
+                if matched_scol is not None and matched_scol in kept_clean.columns:
+                    part = kept_clean.copy()
+                    part["CLEAN_STATE"] = part[matched_scol].fillna("UNKNOWN").astype(str).str.strip().str.upper()
+                    for state, grp in part.groupby("CLEAN_STATE", sort=False):
+                        clean_state = "".join(ch for ch in str(state) if ch.isalnum()) or "UNKNOWN"
+                        file_name = name_format.format(clean_state)
+                        save_grp = grp.drop(columns=["CLEAN_STATE"])
+                        save_grp.to_csv(split_dir / file_name, mode="a", header=file_name not in written, index=False)
+                        written[file_name] = written.get(file_name, 0) + len(save_grp)
 
             if not wrote_kept:  # empty input
                 if hasattr(header, "to_csv"):
@@ -489,7 +525,12 @@ def run_remove(a, out):
                     pd.DataFrame(columns=header).to_csv(nodup_path, index=False)
                     pd.DataFrame(columns=header).to_csv(removed_path, index=False)
 
-            print(f"Records kept: {kept_n:,}")
+            if wrote_pa and pa_path.exists():
+                all_pa_frames.append(pa_path)
+                print(f"Saved PA records to: {lname}_PA.csv ({pa_n:,} records)")
+
+            print(f"Records kept (excluding PA): {kept_n:,}")
+            print(f"PA records separated: {pa_n:,}")
             print(f"Records removed: {removed_n:,}")
             print("\n--- Data Splitting by STATE ---")
             if state_missing:
@@ -498,13 +539,15 @@ def run_remove(a, out):
                 print(f"Saved {file_name} ({n:,} records)")
 
             totals["kept"] += kept_n
+            totals["pa"] += pa_n
             totals["removed"] += removed_n
             
             all_file_stats.append({
                 "file": lname,
                 "kept": kept_n,
+                "pa": pa_n,
                 "removed": removed_n,
-                "total": kept_n + removed_n
+                "total": kept_n + pa_n + removed_n
             })
             
             ok_n += 1
@@ -512,9 +555,16 @@ def run_remove(a, out):
             print(f"ERROR processing {os.path.basename(str(f)) if f else 'COMBINED'}: {type(e).__name__}: {e}")
             fail_n += 1
 
+    # Consolidated PA file across multiple files
+    if len(all_pa_frames) > 1:
+        merged_pa = pd.concat([pd.read_csv(p, dtype=str) for p in all_pa_frames], ignore_index=True)
+        merged_pa.to_csv(out / "ALL_PA_RECORDS.csv", index=False)
+        print(f"\nConsolidated PA file saved: ALL_PA_RECORDS.csv ({len(merged_pa):,} records)")
+
     print(f"\n{'=' * 60}\nPROCESSING COMPLETE")
     print(f"Successful: {ok_n}\nFailed: {fail_n}")
-    print(f"Total records kept: {totals['kept']:,}")
+    print(f"Total records kept (excluding PA): {totals['kept']:,}")
+    print(f"Total PA records separated: {totals['pa']:,}")
     print(f"Total records removed: {totals['removed']:,}")
     print(f"Total new DNC phones found: {len(all_new_dnc_phones):,}")
     
@@ -600,54 +650,9 @@ def select_output_columns(df):
         return df
 
 
-def select_output_columns(df):
-    """Select and normalize to the required output columns:
-    phone_number, first_name, last_name, address1, city, state"""
-    # Create column mapping (case-insensitive)
-    col_map = {str(c).strip().lower(): c for c in df.columns}
-
-    # Define required columns and their possible names
-    column_mappings = {
-        "phone_number": ["phone_number", "phone", "phone number", "telephone", "tel", "mobile", "mobile_phone"],
-        "first_name": ["first_name", "first name", "fname", "first", "given_name"],
-        "last_name": ["last_name", "last name", "lname", "last", "surname", "family_name"],
-        "address1": ["address1", "address", "address_1", "street", "street_address", "addr1"],
-        "city": ["city"],
-        "state": ["state", "st"]
-    }
-
-    # Find the actual column names
-    output_cols = {}
-    missing_cols = []
-
-    for target_name, possible_names in column_mappings.items():
-        found = None
-        for possible in possible_names:
-            if possible in col_map:
-                found = col_map[possible]
-                break
-        if found:
-            output_cols[target_name] = found
-        else:
-            missing_cols.append(target_name)
-
-    if missing_cols:
-        print(f"  -> WARNING: Missing required columns: {', '.join(missing_cols)}")
-        print(f"  -> Available columns: {', '.join(df.columns)}")
-
-    # Select the columns with renamed headers
-    if output_cols:
-        result = df[list(output_cols.values())].copy()
-        result.columns = list(output_cols.keys())
-        return result
-    else:
-        print("  -> ERROR: Could not find any required columns. Returning original data.")
-        return df
-
-
 def process_list_file(input_file, out_base, exclude, fmt, valid_zips, preloaded=None, list_name=None):
     file_name = os.path.basename(input_file) if input_file is not None else "combined_lists"
-    list_name = list_name or extract_list_id(file_name)
+    list_name = extract_list_id(list_name) if list_name else extract_list_id(file_name)
     print(f"\n{'=' * 60}\nProcessing: {file_name} -> Output as: {list_name}\n{'=' * 60}")
 
     list_dir = out_base / list_name
@@ -723,31 +728,33 @@ def process_list_file(input_file, out_base, exclude, fmt, valid_zips, preloaded=
 
         combined = pd.concat([normal.drop(columns=["status"]), aa.drop(columns=["status"]),
                               new.drop(columns=["status"])], ignore_index=True)
-        tx = combined[combined["state"] == "TX"].copy()
-        no_tx = combined[combined["state"] != "TX"].copy()
-        print(f"Total records before TX removal: {len(combined)}")
-        print(f"TX records removed: {len(tx)}")
-        print(f"Records after TX removal: {len(no_tx)}")
+        pa = combined[combined["state"] == "PA"].copy()
+        no_pa = combined[combined["state"] != "PA"].copy()
+        print(f"Total records before PA removal: {len(combined)}")
+        print(f"PA records removed: {len(pa)}")
+        print(f"Records after PA removal: {len(no_pa)}")
+        counts["PA"] = len(pa)
 
-        # Save TX file with selected columns
-        if not tx.empty:
-            tx_output = select_output_columns(tx)
-            tx_output.to_csv(list_dir / f"{list_name}_TX.csv", index=False, encoding="utf-8")
-            print(f"Saved TX records to: {list_name}_TX.csv")
+        # Save PA file with selected columns
+        if not pa.empty:
+            pa_output = select_output_columns(pa)
+            frames["PA"] = pa_output
+            pa_output.to_csv(list_dir / f"{list_name}_PA.csv", index=False, encoding="utf-8")
+            print(f"Saved PA records to: {list_name}_PA.csv")
 
-        # Deduplication (needs phone_number column - use full no_tx data)
-        no_tx["clean_phone"] = clean_phone_re(no_tx["phone_number"])
-        is_dup = no_tx["clean_phone"].isin(exclude)
-        is_short = no_tx["clean_phone"].str.len() < 10
-        dup = no_tx[is_dup | is_short]
-        filtered = no_tx[~(is_dup | is_short)].drop(columns=["clean_phone"]).copy()
+        # Deduplication (needs phone_number column - use full no_pa data)
+        no_pa["clean_phone"] = clean_phone_re(no_pa["phone_number"])
+        is_dup = no_pa["clean_phone"].isin(exclude)
+        is_short = no_pa["clean_phone"].str.len() < 10
+        dup = no_pa[is_dup | is_short]
+        filtered = no_pa[~(is_dup | is_short)].drop(columns=["clean_phone"]).copy()
         print(f"Filtered data (before ZIP validation): {len(filtered)} records")
         print(f"Removed as duplicate/fake/DNC: {len(dup)} records (NOT SAVED)")
 
-        # Save original data with selected columns (from no_tx - includes duplicates)
-        no_tx_output = select_output_columns(no_tx)
-        no_tx_output.to_csv(list_dir / f"{list_name}.csv", index=False, encoding="utf-8")
-        print(f"Saved original data (normal + AA + NEW, no TX): {len(no_tx_output)} records")
+        # Save original data with selected columns (from no_pa - includes duplicates)
+        no_pa_output = select_output_columns(no_pa)
+        no_pa_output.to_csv(list_dir / f"{list_name}.csv", index=False, encoding="utf-8")
+        print(f"Saved original data (normal + AA + NEW, no PA): {len(no_pa_output)} records")
 
         if valid_zips and not filtered.empty:
             print("Validating ZIP codes...")
@@ -765,7 +772,7 @@ def process_list_file(input_file, out_base, exclude, fmt, valid_zips, preloaded=
         print("Selecting required columns for final output...")
         filtered_output = select_output_columns(filtered)
         filtered_output.to_csv(list_dir / f"{list_name}_filtersZIP.csv", index=False, encoding="utf-8")
-        print(f"Saved filtersZIP data (AA + NEW + normal, valid ZIP, no TX, no DNC): {len(filtered_output)} records")
+        print(f"Saved filtersZIP data (AA + NEW + normal, valid ZIP, no PA, no DNC): {len(filtered_output)} records")
 
         if not filtered_output.empty:
             split_by_state(filtered_output, split_dir, list_name, fmt)
@@ -870,11 +877,11 @@ def run_re(a, out):
         print(f" -> Combined {len(parts)} file(s): {len(combined_df):,} records")
         jobs = [(None, combined_df, "COMBINED")]
     else:
-        jobs = [(f, None, safe_name(f.name)) for f in files]
+        jobs = [(f, None, safe_name(Path(f.name).stem)) for f in files]
 
     ok_n = fail_n = 0
-    totals = {"AA": 0, "AM": 0, "NEW": 0, "CALLBK": 0, "DNC": 0, "U": 0}
-    all_special = {"AM": [], "DNC": [], "U": []}
+    totals = {"AA": 0, "AM": 0, "NEW": 0, "CALLBK": 0, "DNC": 0, "U": 0, "PA": 0}
+    all_special = {"AM": [], "DNC": [], "U": [], "PA": []}
     all_new_dnc, ids = set(), []
     for f, preloaded, lname in jobs:
         ok, counts, frames, list_id, new_dnc = process_list_file(f, out, exclude, fmt, valid_zips,
@@ -890,7 +897,7 @@ def run_re(a, out):
         else:
             fail_n += 1
 
-    for k in ("AM", "DNC", "U"):
+    for k in ("AM", "DNC", "U", "PA"):
         if all_special[k]:
             merged = pd.concat(all_special[k], ignore_index=True)
             merged.to_csv(out / f"ALL_{k}_RECORDS.csv", index=False, encoding="utf-8")
@@ -1251,7 +1258,7 @@ TOOLS = {
     "remove": dict(
         title="Remove Pipeline",
         desc="Takes the new order files, removes every number found in the CRM, Answer Machine and DNC lists, "
-             "then splits what is left by state. Can process multiple files at once.",
+             "separates PA (bad state) into its own file, then splits what is left by state. Can process multiple files at once.",
         fn=run_remove,
         fields=[
             dict(name="orders", label="Order files (select several)", kind="files", accept=CSV_XLSX),
@@ -1270,7 +1277,7 @@ TOOLS = {
         ]),
     "re": dict(
         title="RE Pipeline",
-        desc="Processes list .txt files: filters statuses, separates AM, DNC, U (Underage) and TX, removes duplicates, "
+        desc="Processes list .txt files: filters statuses, separates AM, DNC, U (Underage) and PA (bad state), removes duplicates, "
              "validates ZIP codes and splits by state. New DNC and Underage numbers are saved in an updated DNC file.",
         fn=run_re,
         fields=[

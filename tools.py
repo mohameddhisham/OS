@@ -1949,6 +1949,8 @@ def safe_name(name):
 class _ThreadStdout:
     """Sends print() output to a per-thread buffer, so parallel sessions don't mix logs."""
 
+    _is_thread_stdout = True
+
     def __init__(self, real):
         self.real = real
         self.local = threading.local()
@@ -1965,7 +1967,7 @@ class _ThreadStdout:
         return getattr(self.real, name)
 
 
-if not isinstance(sys.stdout, _ThreadStdout):
+if not getattr(sys.stdout, "_is_thread_stdout", False) and type(sys.stdout).__name__ != "_ThreadStdout":
     sys.stdout = _ThreadStdout(sys.stdout)
 _stdout = sys.stdout
 

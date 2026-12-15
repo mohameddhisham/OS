@@ -1,5 +1,6 @@
 """Dual CRM Recycle page: recycle list files against two CRM files, optional state filter, and duplicate checks."""
 import gc
+import importlib
 import io
 import tempfile
 import zipfile
@@ -8,7 +9,18 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from tools import US_STATE_CODES, run_callable_with_log, run_re_dual_crm, safe_name
+import tools as _tools
+
+if not all(
+    hasattr(_tools, _name)
+    for _name in ("US_STATE_CODES", "run_callable_with_log", "run_re_dual_crm", "safe_name")
+):
+    _tools = importlib.reload(_tools)
+
+US_STATE_CODES = _tools.US_STATE_CODES
+run_callable_with_log = _tools.run_callable_with_log
+run_re_dual_crm = _tools.run_re_dual_crm
+safe_name = _tools.safe_name
 
 FILLES_DIR = Path(__file__).parent / "filles"
 DEFAULT_AM_EXCEL = FILLES_DIR / "Answer Machine Calls.xlsx"

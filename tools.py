@@ -921,6 +921,608 @@ def run_re(a, out):
 
 
 # =====================================================================
+# Dual CRM Recycle Pipeline
+# =====================================================================
+US_STATE_NAME_TO_CODE = {
+    "ALABAMA": "AL", "ALASKA": "AK", "ARIZONA": "AZ", "ARKANSAS": "AR",
+    "CALIFORNIA": "CA", "COLORADO": "CO", "CONNECTICUT": "CT", "DELAWARE": "DE",
+    "FLORIDA": "FL", "GEORGIA": "GA", "HAWAII": "HI", "IDAHO": "ID",
+    "ILLINOIS": "IL", "INDIANA": "IN", "IOWA": "IA", "KANSAS": "KS",
+    "KENTUCKY": "KY", "LOUISIANA": "LA", "MAINE": "ME", "MARYLAND": "MD",
+    "MASSACHUSETTS": "MA", "MICHIGAN": "MI", "MINNESOTA": "MN", "MISSISSIPPI": "MS",
+    "MISSOURI": "MO", "MONTANA": "MT", "NEBRASKA": "NE", "NEVADA": "NV",
+    "NEW HAMPSHIRE": "NH", "NEW JERSEY": "NJ", "NEW MEXICO": "NM", "NEW YORK": "NY",
+    "NORTH CAROLINA": "NC", "NORTH DAKOTA": "ND", "OHIO": "OH", "OKLAHOMA": "OK",
+    "OREGON": "OR", "PENNSYLVANIA": "PA", "RHODE ISLAND": "RI", "SOUTH CAROLINA": "SC",
+    "SOUTH DAKOTA": "SD", "TENNESSEE": "TN", "TEXAS": "TX", "UTAH": "UT",
+    "VERMONT": "VT", "VIRGINIA": "VA", "WASHINGTON": "WA", "WEST VIRGINIA": "WV",
+    "WISCONSIN": "WI", "WYOMING": "WY",
+    "DISTRICT OF COLUMBIA": "DC", "WASHINGTON DC": "DC",
+    "WASHINGTON, D.C.": "DC", "D.C.": "DC",
+}
+US_STATE_CODES = sorted(set(US_STATE_NAME_TO_CODE.values()))
+
+RE_VALID_STATUSES = {
+    "AA", "A", "AB", "AL", "B", "AM", "CBHOLD", "CALLBK", "DAIR", "DEC", "DROP",
+    "NEW", "N", "NP", "PDROP", "DC", "PU", "OA", "ERI", "UA", "DNC", "U",
+}
+
+
+def normalize_state_series(series):
+    """Normalize US state names and codes to 2-letter uppercase abbreviations."""
+    s = series.fillna("UNKNOWN").astype(str).str.strip().str.upper()
+    s = s.replace({"": "UNKNOWN", "NAN": "UNKNOWN", "NONE": "UNKNOWN", "NULL": "UNKNOWN"})
+    return s.replace(US_STATE_NAME_TO_CODE)
+
+
+def clean_phone_dual(series):
+    """Normalize phone numbers to last 10 digits, stripping trailing .0 float artifacts first."""
+    s = series.fillna("").astype(str).str.strip().str.replace(r"\.0+$", "", regex=True)
+    s = s.str.replace(r"\D", "", regex=True)
+    s = s.mask(s.str.len() >= 10, s.str[-10:])
+    return s
+
+
+def _valid_phone_set(series):
+    """Return a set of valid 10-digit normalized phone strings."""
+    return {p for p in clean_phone_dual(series).tolist() if len(p) == 10}
+
+
+def read_list_file(path):
+    """Read a list file (.txt tab/auto-delimited, .csv, or Excel) as string DataFrame."""
+    ext = os.path.splitext(str(path))[1].lower()
+    if ext in (".xlsx", ".xls", ".xlsm", ".csv"):
+        return read_file(path, dtype=str)
+    df = pd.read_csv(path, sep="\t", dtype=str, on_bad_lines="skip", encoding="ISO-8859-1")
+    if len(df.columns) <= 1:
+        df = pd.read_csv(path, sep=None, engine="python", dtype=str, on_bad_lines="skip", encoding="ISO-8859-1")
+    return df
+
+
+def _load_dual_crm_source(path, label):
+    """Load one CRM reference file into a set of 10-digit phone numbers."""
+    df = read_file_flexible(path, dtype=str)
+    phone_col = find_phone_column(df)
+    phones = _valid_phone_set(df[phone_col])
+    print(f"  -> Loaded {label}: {len(df):,} rows, {len(phones):,} unique valid phones (column: {phone_col})")
+    del df
+    return phones
+
+
+def process_list_file_dual_crm(
+    input_file,
+    out_base,
+    sources,
+    fmt,
+    valid_zips,
+    allowed_states=None,
+    remove_list_dups=True,
+    save_duplicates_report=True,
+    seen_phones=None,
+    preloaded=None,
+    list_name=None,
+):
+    """Process one list file against dual CRMs, optional state filter, and duplicate checks."""
+    file_name = os.path.basename(str(input_file)) if input_file is not None else "combined_lists"
+    list_name = extract_list_id(list_name) if list_name else extract_list_id(file_name)
+    print(f"\n{'=' * 60}\nProcessing: {file_name} -> Output as: {list_name}\n{'=' * 60}")
+
+    list_dir = out_base / list_name
+    split_dir = list_dir / "Split"
+    split_dir.mkdir(parents=True, exist_ok=True)
+    new_dnc = set()
+
+    try:
+        df = preloaded.copy() if preloaded is not None else read_list_file(input_file)
+        if df.empty and len(df.columns) == 0:
+            raise ValueError("Input file has no columns.")
+
+        col_map = {str(c).strip().lower(): c for c in df.columns}
+        phone_col = col_map.get("phone_number") or col_map.get("phone") or find_phone_column(df)
+        state_col = (
+            col_map.get("state")
+            or col_map.get("st")
+            or col_map.get("state_code")
+            or col_map.get("province")
+        )
+        zip_col = (
+            col_map.get("postal_code")
+            or col_map.get("zip")
+            or col_map.get("postalcode")
+            or col_map.get("zip_code")
+        )
+        status_col = col_map.get("status")
+        if not status_col and len(df.columns) > 0:
+            last_col = df.columns[-1]
+            if last_col not in (phone_col, state_col, zip_col):
+                sample_vals = set(df[last_col].dropna().astype(str).str.strip().str.upper().head(200))
+                if sample_vals & RE_VALID_STATUSES:
+                    status_col = last_col
+
+        rename_map = {}
+        if phone_col != "phone_number":
+            rename_map[phone_col] = "phone_number"
+        if state_col and state_col != "state":
+            rename_map[state_col] = "state"
+        if zip_col and zip_col != "postal_code":
+            rename_map[zip_col] = "postal_code"
+        if rename_map:
+            df = df.rename(columns=rename_map)
+
+        counts = {"AA": 0, "AM": 0, "NEW": 0, "CALLBK": 0, "DNC": 0, "U": 0}
+        frames = {}
+
+        if status_col:
+            df["status"] = df[status_col].fillna("").astype(str).str.strip().str.upper()
+            sel = df[df["status"].isin(RE_VALID_STATUSES)].copy()
+            del df
+
+            special = ["AA", "AM", "NEW", "CALLBK", "DNC", "U"]
+            normal = sel[~sel["status"].isin(special)].copy()
+            aa = sel[sel["status"] == "AA"].copy()
+            am = sel[sel["status"] == "AM"].copy()
+            new = sel[sel["status"] == "NEW"].copy()
+            callbk = sel[sel["status"] == "CALLBK"].copy()
+            dnc = sel[sel["status"] == "DNC"].copy()
+            u = sel[sel["status"] == "U"].copy()
+            counts = {
+                "AA": len(aa), "AM": len(am), "NEW": len(new),
+                "CALLBK": len(callbk), "DNC": len(dnc), "U": len(u),
+            }
+            for k, v in counts.items():
+                print(f"{k} Records Found: {v}")
+
+            if counts["AM"] > 0:
+                am_output = select_output_columns(am.drop(columns=["status"]))
+                frames["AM"] = am_output
+                am_output.to_csv(list_dir / f"{list_name}_AM.csv", index=False, encoding="utf-8")
+                print(f"AM file saved: {list_name}_AM.csv")
+            if counts["DNC"] > 0:
+                dnc_output = select_output_columns(dnc.drop(columns=["status"]))
+                frames["DNC"] = dnc_output
+                dnc_output.to_csv(list_dir / f"{list_name}_DNC.csv", index=False, encoding="utf-8")
+                print(f"DNC file saved: {list_name}_DNC.csv")
+                found = _valid_phone_set(dnc["phone_number"])
+                new_dnc.update(found)
+                print(f"Found {len(found)} DNC phones in this file")
+            if counts["U"] > 0:
+                u_output = select_output_columns(u.drop(columns=["status"]))
+                frames["U"] = u_output
+                u_output.to_csv(list_dir / f"{list_name}_U.csv", index=False, encoding="utf-8")
+                print(f"U (Underage) file saved: {list_name}_U.csv")
+                found_u = _valid_phone_set(u["phone_number"])
+                new_dnc.update(found_u)
+                print(f"Found {len(found_u)} Underage phones in this file")
+
+            combined = pd.concat(
+                [normal.drop(columns=["status"]), aa.drop(columns=["status"]), new.drop(columns=["status"])],
+                ignore_index=True,
+            )
+        else:
+            print("Warning: No status column detected — processing all rows as recyclable leads")
+            combined = df.copy()
+            del df
+
+        if "state" in combined.columns:
+            combined["state"] = normalize_state_series(combined["state"])
+
+        raw_recyclable = len(combined)
+
+        # State filter vs default PA bad-state separation
+        allowed = {str(s).strip().upper() for s in (allowed_states or []) if str(s).strip()}
+        filtered_out_by_state = 0
+        pa_count = 0
+
+        if allowed:
+            if "state" in combined.columns:
+                keep_mask = combined["state"].isin(allowed)
+                filtered_out_by_state = int((~keep_mask).sum())
+                working = combined[keep_mask].copy()
+                print(
+                    f"State filter active (ONLY: {', '.join(sorted(allowed))}): "
+                    f"kept {len(working):,} of {raw_recyclable:,} records "
+                    f"(excluded {filtered_out_by_state:,} from other states)"
+                )
+                if "PA" in allowed:
+                    print("Note: PA was explicitly included in state filter and kept.")
+            else:
+                print("Warning: State filter is active, but no state column was found in this file.")
+                filtered_out_by_state = raw_recyclable
+                working = combined.iloc[0:0].copy()
+        else:
+            if "state" in combined.columns:
+                pa = combined[combined["state"] == "PA"].copy()
+                working = combined[combined["state"] != "PA"].copy()
+                pa_count = len(pa)
+                print(f"Total records before PA removal: {raw_recyclable:,}")
+                print(f"PA records removed: {pa_count:,}")
+                print(f"Records after PA removal: {len(working):,}")
+                if not pa.empty:
+                    pa_output = select_output_columns(pa)
+                    frames["PA"] = pa_output
+                    pa_output.to_csv(list_dir / f"{list_name}_PA.csv", index=False, encoding="utf-8")
+                    print(f"Saved PA records to: {list_name}_PA.csv")
+            else:
+                working = combined.copy()
+
+        # Exclusion & duplicate checking on working records
+        clean_phones = clean_phone_dual(working["phone_number"]) if not working.empty else pd.Series([], dtype=str)
+        is_short = clean_phones.str.len() < 10
+        in_crm1 = (~is_short) & clean_phones.isin(sources["crm1"])
+        in_crm2 = (~is_short) & clean_phones.isin(sources["crm2"])
+        in_am_txt = (~is_short) & clean_phones.isin(sources["am_txt"])
+        in_am_xl = (~is_short) & clean_phones.isin(sources["am_excel"])
+        in_dnc = (~is_short) & clean_phones.isin(sources["dnc"])
+        is_excluded = is_short | in_crm1 | in_crm2 | in_am_txt | in_am_xl | in_dnc
+
+        crm1_only = int((in_crm1 & ~in_crm2).sum())
+        crm2_only = int((in_crm2 & ~in_crm1).sum())
+        both_crms = int((in_crm1 & in_crm2).sum())
+        crm_total = crm1_only + crm2_only + both_crms
+        am_dnc_only = int(((in_am_txt | in_am_xl | in_dnc) & ~in_crm1 & ~in_crm2).sum())
+        invalid_phone = int(is_short.sum())
+
+        excluded_df = working[is_excluded].copy()
+        if not excluded_df.empty:
+            reason_parts = []
+            for idx in excluded_df.index:
+                tags = []
+                if is_short.loc[idx]:
+                    tags.append("INVALID_PHONE")
+                if in_crm1.loc[idx]:
+                    tags.append("CRM_1")
+                if in_crm2.loc[idx]:
+                    tags.append("CRM_2")
+                if in_am_txt.loc[idx]:
+                    tags.append("AM_TXT")
+                if in_am_xl.loc[idx]:
+                    tags.append("AM_EXCEL")
+                if in_dnc.loc[idx]:
+                    tags.append("DNC")
+                reason_parts.append(" + ".join(tags))
+            excluded_df["duplicate_reason"] = reason_parts
+
+        survivors = working[~is_excluded].copy()
+        survivor_phones = clean_phones[~is_excluded]
+
+        seen = seen_phones if seen_phones is not None else set()
+        if not survivors.empty:
+            is_cross_dup = survivor_phones.isin(seen)
+            is_within_dup = pd.Series(False, index=survivors.index)
+            non_cross_mask = ~is_cross_dup
+            if non_cross_mask.any():
+                is_within_dup.loc[non_cross_mask] = survivor_phones.loc[non_cross_mask].duplicated(keep="first")
+
+            dup_in_list_n = int(is_within_dup.sum())
+            dup_across_lists_n = int(is_cross_dup.sum())
+            is_list_dup = is_cross_dup | is_within_dup
+
+            if remove_list_dups:
+                list_dups_df = survivors[is_list_dup].copy()
+                if not list_dups_df.empty:
+                    list_dups_df["duplicate_reason"] = [
+                        "DUPLICATE_ACROSS_LISTS" if is_cross_dup.loc[idx] else "DUPLICATE_IN_LIST"
+                        for idx in list_dups_df.index
+                    ]
+                filtered = survivors[~is_list_dup].copy()
+                seen.update(survivor_phones[~is_list_dup].tolist())
+            else:
+                list_dups_df = survivors.iloc[0:0].copy()
+                filtered = survivors.copy()
+                seen.update(survivor_phones.tolist())
+        else:
+            dup_in_list_n = 0
+            dup_across_lists_n = 0
+            list_dups_df = survivors.iloc[0:0].copy()
+            filtered = survivors.copy()
+
+        list_dups_total = dup_in_list_n + dup_across_lists_n
+
+        print(
+            f"Removed against CRMs: {crm_total:,} "
+            f"(CRM 1 only: {crm1_only:,}, CRM 2 only: {crm2_only:,}, Both CRMs: {both_crms:,})"
+        )
+        print(f"Removed against AM/DNC: {am_dnc_only:,} | Invalid short phones: {invalid_phone:,}")
+        print(
+            f"List duplicates found: {list_dups_total:,} "
+            f"(Within list: {dup_in_list_n:,}, Across lists: {dup_across_lists_n:,}) "
+            f"[{'Removed' if remove_list_dups else 'Kept'}]"
+        )
+
+        # Save duplicates report
+        all_removed_parts = [p for p in (excluded_df, list_dups_df) if not p.empty]
+        if save_duplicates_report and all_removed_parts:
+            all_removed_df = pd.concat(all_removed_parts, ignore_index=True)
+            dup_out = select_output_columns(all_removed_df)
+            dup_out["duplicate_reason"] = all_removed_df["duplicate_reason"].to_numpy()
+            dup_out.to_csv(list_dir / f"{list_name}_duplicates.csv", index=False, encoding="utf-8")
+            print(f"Saved duplicates report: {list_name}_duplicates.csv ({len(dup_out):,} records)")
+            dup_with_source = dup_out.copy()
+            dup_with_source.insert(0, "source_list", list_name)
+            frames["DUPLICATES"] = dup_with_source
+
+        # Save pre-dedup working data
+        if not working.empty:
+            working_output = select_output_columns(working)
+        else:
+            working_output = pd.DataFrame(
+                columns=["phone_number", "first_name", "last_name", "address1", "city", "state"]
+            )
+        working_output.to_csv(list_dir / f"{list_name}.csv", index=False, encoding="utf-8")
+        print(f"Saved pre-dedup data: {len(working_output):,} records")
+
+        # ZIP validation
+        invalid_zip_n = 0
+        if valid_zips and not filtered.empty and "postal_code" in filtered.columns:
+            print("Validating ZIP codes...")
+            zip_clean = filtered["postal_code"].astype(str).str.strip()
+            ok_zip = zip_clean.isin(valid_zips)
+            invalid_zip_df = filtered[~ok_zip]
+            invalid_zip_n = len(invalid_zip_df)
+            invalid_output = select_output_columns(invalid_zip_df)
+            invalid_output.to_csv(list_dir / f"{list_name}_nodup.csv", index=False, encoding="utf-8")
+            print(f"Saved invalid ZIP records: {invalid_zip_n:,} records to {list_name}_nodup.csv")
+            filtered = filtered[ok_zip].copy()
+            print(f"Valid ZIP records for processing: {len(filtered):,} records")
+
+        # Final clean output
+        print("Selecting required columns for final output...")
+        if not filtered.empty:
+            filtered_output = select_output_columns(filtered)
+        else:
+            filtered_output = pd.DataFrame(
+                columns=["phone_number", "first_name", "last_name", "address1", "city", "state"]
+            )
+        filtered_output.to_csv(list_dir / f"{list_name}_filtersZIP.csv", index=False, encoding="utf-8")
+        print(f"Saved final clean data: {len(filtered_output):,} records -> {list_name}_filtersZIP.csv")
+
+        if not filtered_output.empty and "state" in filtered_output.columns:
+            split_by_state(filtered_output, split_dir, list_name, fmt)
+        else:
+            print("No data to split by state.")
+
+        stats = {
+            "list_name": list_name,
+            "raw_recyclable": raw_recyclable,
+            "filtered_out_by_state": filtered_out_by_state,
+            "PA": pa_count,
+            "AA": counts["AA"],
+            "AM": counts["AM"],
+            "NEW": counts["NEW"],
+            "CALLBK": counts["CALLBK"],
+            "DNC": counts["DNC"],
+            "U": counts["U"],
+            "crm1_only": crm1_only,
+            "crm2_only": crm2_only,
+            "both_crms": both_crms,
+            "crm_total": crm_total,
+            "am_dnc_only": am_dnc_only,
+            "invalid_phone": invalid_phone,
+            "dup_in_list": dup_in_list_n,
+            "dup_across_lists": dup_across_lists_n,
+            "list_dups_total": list_dups_total,
+            "invalid_zip": invalid_zip_n,
+            "final_clean": len(filtered_output),
+        }
+        return True, stats, frames, list_name, new_dnc
+    except Exception as e:
+        print(f"ERROR processing {file_name}: {type(e).__name__}: {e}")
+        return False, {}, {}, list_name, new_dnc
+
+
+def run_re_dual_crm(a, out):
+    """Recycle list files against two CRM files, optional state filter, and duplicate checks."""
+    fmt = need_placeholder(a.get("name_format", "{}.csv"))
+    print("=" * 60)
+    print("DUAL CRM RECYCLE PIPELINE")
+    print("=" * 60)
+
+    print("Loading reference data...")
+    sources = {
+        "crm1": set(),
+        "crm2": set(),
+        "am_txt": set(),
+        "am_excel": set(),
+        "dnc": set(),
+    }
+
+    if not a.get("crm1"):
+        raise ValueError("CRM File 1 is required.")
+    sources["crm1"] = _load_dual_crm_source(a["crm1"], "CRM File 1")
+
+    if a.get("crm2"):
+        sources["crm2"] = _load_dual_crm_source(a["crm2"], "CRM File 2")
+    else:
+        print("  -> CRM File 2 not provided — running with CRM File 1 only.")
+
+    crm_overlap = len(sources["crm1"] & sources["crm2"])
+    crm_combined = len(sources["crm1"] | sources["crm2"])
+    crm_stats = {
+        "crm1_unique": len(sources["crm1"]),
+        "crm2_unique": len(sources["crm2"]),
+        "crm_overlap": crm_overlap,
+        "crm_combined": crm_combined,
+    }
+    print(
+        f"  -> Combined CRM phones: {crm_combined:,} "
+        f"(CRM 1: {crm_stats['crm1_unique']:,}, CRM 2: {crm_stats['crm2_unique']:,}, Overlap: {crm_overlap:,})"
+    )
+
+    if a.get("am_txt"):
+        try:
+            am_txt = pd.read_csv(a["am_txt"], header=None, names=["AM_PHONE"], dtype=str, low_memory=False)
+            sources["am_txt"] = _valid_phone_set(am_txt["AM_PHONE"])
+            print(f"  -> Loaded Answer Machine TXT: {len(am_txt):,} rows ({len(sources['am_txt']):,} valid phones)")
+            del am_txt
+        except Exception as e:
+            print(f"  -> ERROR loading Answer Machine TXT: {type(e).__name__}: {e}")
+            raise
+    else:
+        print("  -> Answer Machine TXT not provided (skipped).")
+
+    if a.get("am_excel"):
+        try:
+            am_xl = read_file(a["am_excel"], dtype=str)
+            am_xl_phone_col = find_phone_column(am_xl)
+            sources["am_excel"] = _valid_phone_set(am_xl[am_xl_phone_col])
+            print(
+                f"  -> Loaded Answer Machine Excel: {len(am_xl):,} rows "
+                f"({len(sources['am_excel']):,} valid phones, column: {am_xl_phone_col})"
+            )
+            del am_xl
+        except Exception as e:
+            print(f"  -> ERROR loading Answer Machine Excel: {type(e).__name__}: {e}")
+            raise
+    else:
+        print("  -> Answer Machine Excel not provided (skipped).")
+
+    if a.get("dnc"):
+        try:
+            dnc = read_file(a["dnc"], dtype=str)
+            sources["dnc"] = _valid_phone_set(dnc.iloc[:, 0])
+            print(f"  -> Loaded DNC Excel: {len(dnc):,} rows ({len(sources['dnc']):,} valid phones)")
+            del dnc
+        except Exception as e:
+            print(f"  -> ERROR loading DNC file: {type(e).__name__}: {e}")
+            raise
+    else:
+        print("  -> DNC Excel not provided (skipped).")
+
+    valid_zips = set()
+    if a.get("zip_file"):
+        print("Loading valid ZIP codes...")
+        try:
+            zdf = pd.read_csv(a["zip_file"], dtype=str)
+            zip_col = next((c for c in zdf.columns if "zip" in str(c).lower()), zdf.columns[0])
+            valid_zips = set(zdf[zip_col].astype(str).str.strip())
+            print(f"  -> Loaded {len(valid_zips):,} valid ZIP codes (column: {zip_col})")
+        except Exception as e:
+            print(f"  -> Error loading ZIP validation file: {e}")
+    else:
+        print("ZIP targeting file not provided (ZIP validation skipped).")
+
+    allowed_states = [str(s).strip().upper() for s in (a.get("allowed_states") or []) if str(s).strip()]
+    remove_list_dups = bool(a.get("remove_list_dups", True))
+    save_duplicates_report = bool(a.get("save_duplicates_report", True))
+
+    if allowed_states:
+        print(f"State Filter: Keeping ONLY {', '.join(sorted(set(allowed_states)))}")
+    else:
+        print("State Filter: ALL states (PA treated as bad state and separated)")
+
+    files = sorted(a["lists"], key=lambda p: p.name)
+    combine = bool(a.get("combine"))
+    print(f"\nFound {len(files)} file(s) to process")
+
+    if combine:
+        print(" -> Combine mode ON: merging all list files into one list")
+        parts = []
+        for f in files:
+            try:
+                parts.append(read_list_file(f))
+            except Exception as e:
+                print(f" ERROR reading {f.name}: {type(e).__name__}: {e}")
+        if not parts:
+            raise ValueError("No readable list files to combine.")
+        combined_df = pd.concat(parts, ignore_index=True)
+        print(f" -> Combined {len(parts)} file(s): {len(combined_df):,} records")
+        jobs = [(None, combined_df, "COMBINED")]
+    else:
+        jobs = [(f, None, safe_name(Path(f.name).stem)) for f in files]
+
+    ok_n = fail_n = 0
+    totals = {
+        "raw_recyclable": 0, "filtered_out_by_state": 0, "PA": 0,
+        "AA": 0, "AM": 0, "NEW": 0, "CALLBK": 0, "DNC": 0, "U": 0,
+        "crm1_only": 0, "crm2_only": 0, "both_crms": 0, "crm_total": 0,
+        "am_dnc_only": 0, "invalid_phone": 0,
+        "dup_in_list": 0, "dup_across_lists": 0, "list_dups_total": 0,
+        "invalid_zip": 0, "final_clean": 0,
+    }
+    all_special = {"AM": [], "DNC": [], "U": [], "PA": [], "DUPLICATES": []}
+    all_new_dnc, ids = set(), []
+    per_file_stats = []
+    seen_phones = set()
+
+    for f, preloaded, lname in jobs:
+        ok, stats, frames, list_id, new_dnc = process_list_file_dual_crm(
+            f,
+            out,
+            sources,
+            fmt,
+            valid_zips,
+            allowed_states=allowed_states,
+            remove_list_dups=remove_list_dups,
+            save_duplicates_report=save_duplicates_report,
+            seen_phones=seen_phones,
+            preloaded=preloaded,
+            list_name=lname,
+        )
+        if ok:
+            ok_n += 1
+            ids.append(list_id)
+            per_file_stats.append(stats)
+            for k in totals:
+                totals[k] += stats.get(k, 0)
+            for k in all_special:
+                if k in frames and not frames[k].empty:
+                    all_special[k].append(frames[k])
+            all_new_dnc.update(new_dnc)
+        else:
+            fail_n += 1
+
+    consolidated_names = {
+        "AM": "ALL_AM_RECORDS.csv",
+        "DNC": "ALL_DNC_RECORDS.csv",
+        "U": "ALL_U_RECORDS.csv",
+        "PA": "ALL_PA_RECORDS.csv",
+        "DUPLICATES": "ALL_DUPLICATES_REMOVED.csv",
+    }
+    for k, filename in consolidated_names.items():
+        if all_special[k]:
+            merged = pd.concat(all_special[k], ignore_index=True)
+            merged.to_csv(out / filename, index=False, encoding="utf-8")
+            print(f"\nConsolidated {k} file saved: {filename} ({len(merged):,} records)")
+
+    print(f"\n{'=' * 60}\nPROCESSING COMPLETE")
+    print(f"Successful: {ok_n}\nFailed: {fail_n}\nProcessed List IDs: {', '.join(ids)}")
+    print(f"Total Input Recyclable Leads: {totals['raw_recyclable']:,}")
+    print(
+        f"Total Removed by CRMs: {totals['crm_total']:,} "
+        f"(CRM 1 only: {totals['crm1_only']:,}, CRM 2 only: {totals['crm2_only']:,}, Both: {totals['both_crms']:,})"
+    )
+    print(
+        f"Total List Duplicates: {totals['list_dups_total']:,} "
+        f"(Within lists: {totals['dup_in_list']:,}, Across lists: {totals['dup_across_lists']:,})"
+    )
+    print(f"Total Final Clean Leads: {totals['final_clean']:,}")
+    print(f"Total New DNC Phones Found: {len(all_new_dnc):,}")
+
+    if all_new_dnc:
+        print(f"\n--- Updating DNC File ---")
+        if a.get("dnc"):
+            update_dnc_file(a["dnc"], all_new_dnc, out / "DNC_updated.xlsx")
+        else:
+            pd.DataFrame({"DNCList": sorted(all_new_dnc)}).to_excel(out / "DNC_new_found.xlsx", index=False)
+            print(f"Saved new DNC phones to DNC_new_found.xlsx ({len(all_new_dnc):,} phones)")
+    else:
+        print(f"\n--- DNC Update ---")
+        print("No new DNC phones found across all files")
+
+    print(f"{'=' * 60}")
+
+    return {
+        "ok_n": ok_n,
+        "fail_n": fail_n,
+        "totals": totals,
+        "per_file": per_file_stats,
+        "crm_stats": crm_stats,
+        "allowed_states": sorted(set(allowed_states)),
+        "new_dnc_count": len(all_new_dnc),
+    }
+
+
+# =====================================================================
 # Tool 3 - Add State Column from Phone Area Code
 # =====================================================================
 AREA_CODE_TO_STATE = {
@@ -1370,14 +1972,21 @@ _stdout = sys.stdout
 
 def run_tool(key, args, out_dir):
     """Run one tool. Returns (ok, log_text)."""
+    ok, log_text, _ = run_callable_with_log(TOOLS[key]["fn"], args, Path(out_dir))
+    return ok, log_text
+
+
+def run_callable_with_log(fn, *args, **kwargs):
+    """Run any callable while capturing per-thread stdout. Returns (ok, log_text, result)."""
     buf = io.StringIO()
     _stdout.local.buf = buf
     ok = True
+    res = None
     try:
-        TOOLS[key]["fn"](args, Path(out_dir))
+        res = fn(*args, **kwargs)
     except Exception as e:
         ok = False
         print(f"\nERROR: {type(e).__name__}: {e}")
     finally:
         _stdout.local.buf = None
-    return ok, buf.getvalue()
+    return ok, buf.getvalue(), res

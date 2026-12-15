@@ -10,6 +10,7 @@ from pathlib import Path
 import streamlit as st
 
 from tools import TOOLS, run_tool, safe_name
+from dual_crm_recycle import show_dual_crm_recycle_page
 from db_page import show_database_page
 from crm_analysis import save_crm_data, show_crm_analysis_page
 from vendor_app import show_vendor_page
@@ -166,7 +167,10 @@ with st.sidebar:
         st.rerun()
     
     st.divider()
-    page = st.radio("Select Page", ["Data Tools", "CRM Analysis", "Database Viewer", "Vendor Comparison"])
+    page = st.radio(
+        "Select Page",
+        ["Data Tools", "Dual CRM Recycle", "CRM Analysis", "Database Viewer", "Vendor Comparison"],
+    )
 
 if page == "Data Tools":
     st.title("Data Tools")
@@ -235,6 +239,8 @@ if page == "Data Tools":
                     with st.spinner("Processing your files..."):
                         st.session_state.setdefault("results", {})[key] = process(key, spec, values)
             show_results(key)
+elif page == "Dual CRM Recycle":
+    show_dual_crm_recycle_page()
 elif page == "CRM Analysis":
     show_crm_analysis_page()
 elif page == "Vendor Comparison":

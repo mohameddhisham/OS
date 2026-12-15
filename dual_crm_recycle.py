@@ -11,7 +11,7 @@ import streamlit as st
 
 import tools as _tools
 
-if not all(
+if getattr(_tools, "DUAL_CRM_RECYCLE_VERSION", 0) < 2 or not all(
     hasattr(_tools, _name)
     for _name in ("US_STATE_CODES", "run_callable_with_log", "run_re_dual_crm", "safe_name")
 ):
@@ -24,7 +24,6 @@ safe_name = _tools.safe_name
 
 FILLES_DIR = Path(__file__).parent / "filles"
 DEFAULT_AM_EXCEL = FILLES_DIR / "Answer Machine Calls.xlsx"
-DEFAULT_ZIP_CSV = FILLES_DIR / "MLA ZIP_Targeting.csv"
 DEFAULT_DNC_XLSX = FILLES_DIR / "DNC.xlsx"
 
 
@@ -82,7 +81,7 @@ def _render_results():
     crm_stats = summary.get("crm_stats") or {}
 
     if summary:
-        c1, c2, c3, c4 = st.columns(4)
+        c1, c2, c3, c4, c5 = st.columns(5)
         c1.metric("Input Leads", f"{totals.get('raw_recyclable', 0):,}")
         c2.metric(
             "Removed by CRMs",
@@ -94,6 +93,11 @@ def _render_results():
             ),
         )
         c3.metric(
+            "List DNC / U",
+            f"{totals.get('list_dnc_u_removed', 0):,}",
+            help="Phones appearing with DNC or U (Underage) disposition across the uploaded lists, removed from the clean list after CRM filtering.",
+        )
+        c4.metric(
             "List Duplicates",
             f"{totals.get('list_dups_total', 0):,}",
             help=(
@@ -101,7 +105,7 @@ def _render_results():
                 f"Across lists: {totals.get('dup_across_lists', 0):,}"
             ),
         )
-        c4.metric("Final Clean", f"{totals.get('final_clean', 0):,}")
+        c5.metric("Final Clean", f"{totals.get('final_clean', 0):,}")
 
         st.caption(
             f"CRM Reference Loaded — CRM 1: {crm_stats.get('crm1_unique', 0):,} unique | "
@@ -128,9 +132,9 @@ def _render_results():
                     "CRM 2 Only": row.get("crm2_only", 0),
                     "Both CRMs": row.get("both_crms", 0),
                     "AM/DNC": row.get("am_dnc_only", 0),
+                    "List DNC / U": row.get("list_dnc_u_removed", 0),
                     "List Dups": row.get("list_dups_total", 0),
                     "Invalid Phone": row.get("invalid_phone", 0),
-                    "Invalid ZIP": row.get("invalid_zip", 0),
                     "Final Clean": row.get("final_clean", 0),
                 })
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
@@ -162,8 +166,8 @@ def show_dual_crm_recycle_page():
     """Render the Dual CRM Recycle page."""
     st.title("Dual CRM Recycle")
     st.caption(
-        "Recycle multiple list files against two CRM files, optionally filter to keep only specific states, "
-        "and check/remove duplicates within and across lists."
+        "Recycle multiple list files against two CRM files, remove all DNC & U (Underage) disposition numbers from the clean list, "
+        "optionally filter to keep only specific states, and check/remove duplicates within and across lists (no ZIP code filtering)."
     )
 
     st.subheader("1. List Files")
@@ -215,7 +219,7 @@ def show_dual_crm_recycle_page():
         key="dcr_save_dups",
     )
 
-    with st.expander("Reference Files & Output Options (AM, DNC, ZIP, Split format)", expanded=False):
+    with st.expander("Reference Files & Output Options (AM, DNC, Split format)", expanded=False):
         am_txt = st.file_uploader(
             "Answer Machine Calls (.txt, optional)",
             type=["txt", "csv"],
@@ -235,21 +239,6 @@ def show_dual_crm_recycle_page():
                 "Answer Machine Calls (Excel, optional)",
                 type=["xlsx", "xls", "xlsm"],
                 key="dcr_am_xl",
-            )
-
-        use_default_zip = st.checkbox(
-            f"Use default {DEFAULT_ZIP_CSV.name}",
-            value=DEFAULT_ZIP_CSV.exists(),
-            key="dcr_use_def_zip",
-        )
-        zip_file = None
-        if use_default_zip and DEFAULT_ZIP_CSV.exists():
-            st.info(f"Using default: {DEFAULT_ZIP_CSV}")
-        else:
-            zip_file = st.file_uploader(
-                "ZIP targeting file (.csv, optional)",
-                type=["csv"],
-                key="dcr_zip_file",
             )
 
         use_default_dnc = st.checkbox(
@@ -300,7 +289,6 @@ def show_dual_crm_recycle_page():
                     crm2_path = _save_upload(crm2, tmp_path / "in" / "crm2") if crm2 is not None else None
                     am_txt_path = _save_upload(am_txt, tmp_path / "in" / "am_txt") if am_txt is not None else None
                     am_xl_path = _resolve_optional_ref(am_excel, use_default_am_xl, DEFAULT_AM_EXCEL, tmp_path / "in" / "am_excel")
-                    zip_path = _resolve_optional_ref(zip_file, use_default_zip, DEFAULT_ZIP_CSV, tmp_path / "in" / "zip")
                     dnc_path = _resolve_optional_ref(dnc_file, use_default_dnc, DEFAULT_DNC_XLSX, tmp_path / "in" / "dnc")
 
                     args = {
@@ -310,7 +298,6 @@ def show_dual_crm_recycle_page():
                         "crm2": crm2_path,
                         "am_txt": am_txt_path,
                         "am_excel": am_xl_path,
-                        "zip_file": zip_path,
                         "dnc": dnc_path,
                         "allowed_states": list(allowed_states),
                         "remove_list_dups": bool(remove_list_dups),

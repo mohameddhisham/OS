@@ -923,6 +923,8 @@ def run_re(a, out):
 # =====================================================================
 # Dual CRM Recycle Pipeline
 # =====================================================================
+DUAL_CRM_RECYCLE_VERSION = 2
+
 US_STATE_NAME_TO_CODE = {
     "ALABAMA": "AL", "ALASKA": "AK", "ARIZONA": "AZ", "ARKANSAS": "AR",
     "CALIFORNIA": "CA", "COLORADO": "CO", "CONNECTICUT": "CT", "DELAWARE": "DE",
@@ -989,12 +991,56 @@ def _load_dual_crm_source(path, label):
     return phones
 
 
+def _normalize_status_series(series):
+    """Normalize disposition/status values (mapping DO NOT CALL -> DNC, UNDERAGE -> U)."""
+    s = series.fillna("").astype(str).str.strip().str.upper()
+    return s.replace({"DO NOT CALL": "DNC", "DONOTCALL": "DNC", "UNDERAGE": "U"})
+
+
+def _detect_dual_crm_columns(df):
+    """Detect phone, state, and status/disposition columns case-insensitively."""
+    col_map = {str(c).strip().lower(): c for c in df.columns}
+    phone_col = col_map.get("phone_number") or col_map.get("phone") or find_phone_column(df)
+    state_col = (
+        col_map.get("state")
+        or col_map.get("st")
+        or col_map.get("state_code")
+        or col_map.get("province")
+    )
+    status_col = (
+        col_map.get("status")
+        or col_map.get("disposition")
+        or col_map.get("call_disposition")
+        or col_map.get("disp")
+    )
+    if not status_col and len(df.columns) > 0:
+        last_col = df.columns[-1]
+        if last_col not in (phone_col, state_col):
+            sample_vals = set(_normalize_status_series(df[last_col].dropna().head(200)))
+            if sample_vals & RE_VALID_STATUSES:
+                status_col = last_col
+    return phone_col, state_col, status_col
+
+
+def _extract_list_dnc_u_phones(df):
+    """Extract unique valid 10-digit phones marked with DNC or U disposition in a list DataFrame."""
+    if df.empty or len(df.columns) == 0:
+        return set(), set()
+    phone_col, _, status_col = _detect_dual_crm_columns(df)
+    if not status_col:
+        return set(), set()
+    norm_status = _normalize_status_series(df[status_col])
+    dnc_phones = _valid_phone_set(df.loc[norm_status == "DNC", phone_col])
+    u_phones = _valid_phone_set(df.loc[norm_status == "U", phone_col])
+    return dnc_phones, u_phones
+
+
 def process_list_file_dual_crm(
     input_file,
     out_base,
     sources,
     fmt,
-    valid_zips,
+    valid_zips=None,
     allowed_states=None,
     remove_list_dups=True,
     save_duplicates_report=True,
@@ -1002,7 +1048,7 @@ def process_list_file_dual_crm(
     preloaded=None,
     list_name=None,
 ):
-    """Process one list file against dual CRMs, optional state filter, and duplicate checks."""
+    """Process one list file against dual CRMs, list DNC/U dispositions, optional state filter, and duplicate checks."""
     file_name = os.path.basename(str(input_file)) if input_file is not None else "combined_lists"
     list_name = extract_list_id(list_name) if list_name else extract_list_id(file_name)
     print(f"\n{'=' * 60}\nProcessing: {file_name} -> Output as: {list_name}\n{'=' * 60}")
@@ -1017,35 +1063,13 @@ def process_list_file_dual_crm(
         if df.empty and len(df.columns) == 0:
             raise ValueError("Input file has no columns.")
 
-        col_map = {str(c).strip().lower(): c for c in df.columns}
-        phone_col = col_map.get("phone_number") or col_map.get("phone") or find_phone_column(df)
-        state_col = (
-            col_map.get("state")
-            or col_map.get("st")
-            or col_map.get("state_code")
-            or col_map.get("province")
-        )
-        zip_col = (
-            col_map.get("postal_code")
-            or col_map.get("zip")
-            or col_map.get("postalcode")
-            or col_map.get("zip_code")
-        )
-        status_col = col_map.get("status")
-        if not status_col and len(df.columns) > 0:
-            last_col = df.columns[-1]
-            if last_col not in (phone_col, state_col, zip_col):
-                sample_vals = set(df[last_col].dropna().astype(str).str.strip().str.upper().head(200))
-                if sample_vals & RE_VALID_STATUSES:
-                    status_col = last_col
+        phone_col, state_col, status_col = _detect_dual_crm_columns(df)
 
         rename_map = {}
         if phone_col != "phone_number":
             rename_map[phone_col] = "phone_number"
         if state_col and state_col != "state":
             rename_map[state_col] = "state"
-        if zip_col and zip_col != "postal_code":
-            rename_map[zip_col] = "postal_code"
         if rename_map:
             df = df.rename(columns=rename_map)
 
@@ -1053,7 +1077,7 @@ def process_list_file_dual_crm(
         frames = {}
 
         if status_col:
-            df["status"] = df[status_col].fillna("").astype(str).str.strip().str.upper()
+            df["status"] = _normalize_status_series(df[status_col])
             sel = df[df["status"].isin(RE_VALID_STATUSES)].copy()
             del df
 
@@ -1150,16 +1174,19 @@ def process_list_file_dual_crm(
         is_short = clean_phones.str.len() < 10
         in_crm1 = (~is_short) & clean_phones.isin(sources["crm1"])
         in_crm2 = (~is_short) & clean_phones.isin(sources["crm2"])
+        in_list_dnc = (~is_short) & clean_phones.isin(sources.get("list_dnc", set()))
+        in_list_u = (~is_short) & clean_phones.isin(sources.get("list_u", set()))
         in_am_txt = (~is_short) & clean_phones.isin(sources["am_txt"])
         in_am_xl = (~is_short) & clean_phones.isin(sources["am_excel"])
         in_dnc = (~is_short) & clean_phones.isin(sources["dnc"])
-        is_excluded = is_short | in_crm1 | in_crm2 | in_am_txt | in_am_xl | in_dnc
+        is_excluded = is_short | in_crm1 | in_crm2 | in_list_dnc | in_list_u | in_am_txt | in_am_xl | in_dnc
 
         crm1_only = int((in_crm1 & ~in_crm2).sum())
         crm2_only = int((in_crm2 & ~in_crm1).sum())
         both_crms = int((in_crm1 & in_crm2).sum())
         crm_total = crm1_only + crm2_only + both_crms
-        am_dnc_only = int(((in_am_txt | in_am_xl | in_dnc) & ~in_crm1 & ~in_crm2).sum())
+        list_dnc_u_removed = int(((in_list_dnc | in_list_u) & ~in_crm1 & ~in_crm2).sum())
+        am_dnc_only = int(((in_am_txt | in_am_xl | in_dnc) & ~in_crm1 & ~in_crm2 & ~in_list_dnc & ~in_list_u).sum())
         invalid_phone = int(is_short.sum())
 
         excluded_df = working[is_excluded].copy()
@@ -1173,6 +1200,10 @@ def process_list_file_dual_crm(
                     tags.append("CRM_1")
                 if in_crm2.loc[idx]:
                     tags.append("CRM_2")
+                if in_list_dnc.loc[idx]:
+                    tags.append("LIST_DNC_DISPOSITION")
+                if in_list_u.loc[idx]:
+                    tags.append("LIST_U_DISPOSITION")
                 if in_am_txt.loc[idx]:
                     tags.append("AM_TXT")
                 if in_am_xl.loc[idx]:
@@ -1222,7 +1253,10 @@ def process_list_file_dual_crm(
             f"Removed against CRMs: {crm_total:,} "
             f"(CRM 1 only: {crm1_only:,}, CRM 2 only: {crm2_only:,}, Both CRMs: {both_crms:,})"
         )
-        print(f"Removed against AM/DNC: {am_dnc_only:,} | Invalid short phones: {invalid_phone:,}")
+        print(
+            f"Removed as List DNC/U disposition: {list_dnc_u_removed:,} | "
+            f"Removed against AM/DNC: {am_dnc_only:,} | Invalid short phones: {invalid_phone:,}"
+        )
         print(
             f"List duplicates found: {list_dups_total:,} "
             f"(Within list: {dup_in_list_n:,}, Across lists: {dup_across_lists_n:,}) "
@@ -1251,30 +1285,17 @@ def process_list_file_dual_crm(
         working_output.to_csv(list_dir / f"{list_name}.csv", index=False, encoding="utf-8")
         print(f"Saved pre-dedup data: {len(working_output):,} records")
 
-        # ZIP validation
-        invalid_zip_n = 0
-        if valid_zips and not filtered.empty and "postal_code" in filtered.columns:
-            print("Validating ZIP codes...")
-            zip_clean = filtered["postal_code"].astype(str).str.strip()
-            ok_zip = zip_clean.isin(valid_zips)
-            invalid_zip_df = filtered[~ok_zip]
-            invalid_zip_n = len(invalid_zip_df)
-            invalid_output = select_output_columns(invalid_zip_df)
-            invalid_output.to_csv(list_dir / f"{list_name}_nodup.csv", index=False, encoding="utf-8")
-            print(f"Saved invalid ZIP records: {invalid_zip_n:,} records to {list_name}_nodup.csv")
-            filtered = filtered[ok_zip].copy()
-            print(f"Valid ZIP records for processing: {len(filtered):,} records")
-
-        # Final clean output
-        print("Selecting required columns for final output...")
+        # Final clean output (ZIP filtering disabled in Dual CRM Recycle)
+        print("Selecting required columns for final clean output (ZIP filtering disabled)...")
         if not filtered.empty:
             filtered_output = select_output_columns(filtered)
         else:
             filtered_output = pd.DataFrame(
                 columns=["phone_number", "first_name", "last_name", "address1", "city", "state"]
             )
-        filtered_output.to_csv(list_dir / f"{list_name}_filtersZIP.csv", index=False, encoding="utf-8")
-        print(f"Saved final clean data: {len(filtered_output):,} records -> {list_name}_filtersZIP.csv")
+        filtered_output.to_csv(list_dir / f"{list_name}_clean.csv", index=False, encoding="utf-8")
+        frames["CLEAN"] = filtered_output
+        print(f"Saved final clean data: {len(filtered_output):,} records -> {list_name}_clean.csv")
 
         if not filtered_output.empty and "state" in filtered_output.columns:
             split_by_state(filtered_output, split_dir, list_name, fmt)
@@ -1296,12 +1317,12 @@ def process_list_file_dual_crm(
             "crm2_only": crm2_only,
             "both_crms": both_crms,
             "crm_total": crm_total,
+            "list_dnc_u_removed": list_dnc_u_removed,
             "am_dnc_only": am_dnc_only,
             "invalid_phone": invalid_phone,
             "dup_in_list": dup_in_list_n,
             "dup_across_lists": dup_across_lists_n,
             "list_dups_total": list_dups_total,
-            "invalid_zip": invalid_zip_n,
             "final_clean": len(filtered_output),
         }
         return True, stats, frames, list_name, new_dnc
@@ -1321,6 +1342,8 @@ def run_re_dual_crm(a, out):
     sources = {
         "crm1": set(),
         "crm2": set(),
+        "list_dnc": set(),
+        "list_u": set(),
         "am_txt": set(),
         "am_excel": set(),
         "dnc": set(),
@@ -1388,18 +1411,7 @@ def run_re_dual_crm(a, out):
     else:
         print("  -> DNC Excel not provided (skipped).")
 
-    valid_zips = set()
-    if a.get("zip_file"):
-        print("Loading valid ZIP codes...")
-        try:
-            zdf = pd.read_csv(a["zip_file"], dtype=str)
-            zip_col = next((c for c in zdf.columns if "zip" in str(c).lower()), zdf.columns[0])
-            valid_zips = set(zdf[zip_col].astype(str).str.strip())
-            print(f"  -> Loaded {len(valid_zips):,} valid ZIP codes (column: {zip_col})")
-        except Exception as e:
-            print(f"  -> Error loading ZIP validation file: {e}")
-    else:
-        print("ZIP targeting file not provided (ZIP validation skipped).")
+    print("ZIP code filtering: DISABLED (all ZIP codes kept)")
 
     allowed_states = [str(s).strip().upper() for s in (a.get("allowed_states") or []) if str(s).strip()]
     remove_list_dups = bool(a.get("remove_list_dups", True))
@@ -1414,32 +1426,44 @@ def run_re_dual_crm(a, out):
     combine = bool(a.get("combine"))
     print(f"\nFound {len(files)} file(s) to process")
 
+    ok_n = fail_n = 0
+    loaded_files = []
+    for f in files:
+        try:
+            df_loaded = read_list_file(f)
+            loaded_files.append((f, df_loaded))
+            dnc_set, u_set = _extract_list_dnc_u_phones(df_loaded)
+            sources["list_dnc"].update(dnc_set)
+            sources["list_u"].update(u_set)
+        except Exception as e:
+            print(f" ERROR reading {f.name}: {type(e).__name__}: {e}")
+            fail_n += 1
+
+    print(
+        f"Found {len(sources['list_dnc']):,} unique DNC-disposition phone(s) and "
+        f"{len(sources['list_u']):,} unique U-disposition phone(s) across all uploaded list files — "
+        f"these will be removed from all clean lists."
+    )
+
     if combine:
         print(" -> Combine mode ON: merging all list files into one list")
-        parts = []
-        for f in files:
-            try:
-                parts.append(read_list_file(f))
-            except Exception as e:
-                print(f" ERROR reading {f.name}: {type(e).__name__}: {e}")
-        if not parts:
+        if not loaded_files:
             raise ValueError("No readable list files to combine.")
-        combined_df = pd.concat(parts, ignore_index=True)
-        print(f" -> Combined {len(parts)} file(s): {len(combined_df):,} records")
+        combined_df = pd.concat([df_item for _, df_item in loaded_files], ignore_index=True)
+        print(f" -> Combined {len(loaded_files)} file(s): {len(combined_df):,} records")
         jobs = [(None, combined_df, "COMBINED")]
     else:
-        jobs = [(f, None, safe_name(Path(f.name).stem)) for f in files]
+        jobs = [(f, df_item, safe_name(Path(f.name).stem)) for f, df_item in loaded_files]
 
-    ok_n = fail_n = 0
     totals = {
         "raw_recyclable": 0, "filtered_out_by_state": 0, "PA": 0,
         "AA": 0, "AM": 0, "NEW": 0, "CALLBK": 0, "DNC": 0, "U": 0,
         "crm1_only": 0, "crm2_only": 0, "both_crms": 0, "crm_total": 0,
-        "am_dnc_only": 0, "invalid_phone": 0,
+        "list_dnc_u_removed": 0, "am_dnc_only": 0, "invalid_phone": 0,
         "dup_in_list": 0, "dup_across_lists": 0, "list_dups_total": 0,
-        "invalid_zip": 0, "final_clean": 0,
+        "final_clean": 0,
     }
-    all_special = {"AM": [], "DNC": [], "U": [], "PA": [], "DUPLICATES": []}
+    all_special = {"AM": [], "DNC": [], "U": [], "PA": [], "DUPLICATES": [], "CLEAN": []}
     all_new_dnc, ids = set(), []
     per_file_stats = []
     seen_phones = set()
@@ -1450,7 +1474,6 @@ def run_re_dual_crm(a, out):
             out,
             sources,
             fmt,
-            valid_zips,
             allowed_states=allowed_states,
             remove_list_dups=remove_list_dups,
             save_duplicates_report=save_duplicates_report,
@@ -1484,6 +1507,11 @@ def run_re_dual_crm(a, out):
             merged.to_csv(out / filename, index=False, encoding="utf-8")
             print(f"\nConsolidated {k} file saved: {filename} ({len(merged):,} records)")
 
+    if len(all_special["CLEAN"]) > 1:
+        merged_clean = pd.concat(all_special["CLEAN"], ignore_index=True)
+        merged_clean.to_csv(out / "ALL_CLEAN_RECORDS.csv", index=False, encoding="utf-8")
+        print(f"\nConsolidated CLEAN file saved: ALL_CLEAN_RECORDS.csv ({len(merged_clean):,} records)")
+
     print(f"\n{'=' * 60}\nPROCESSING COMPLETE")
     print(f"Successful: {ok_n}\nFailed: {fail_n}\nProcessed List IDs: {', '.join(ids)}")
     print(f"Total Input Recyclable Leads: {totals['raw_recyclable']:,}")
@@ -1491,6 +1519,7 @@ def run_re_dual_crm(a, out):
         f"Total Removed by CRMs: {totals['crm_total']:,} "
         f"(CRM 1 only: {totals['crm1_only']:,}, CRM 2 only: {totals['crm2_only']:,}, Both: {totals['both_crms']:,})"
     )
+    print(f"Total Removed as List DNC/U Disposition: {totals['list_dnc_u_removed']:,}")
     print(
         f"Total List Duplicates: {totals['list_dups_total']:,} "
         f"(Within lists: {totals['dup_in_list']:,}, Across lists: {totals['dup_across_lists']:,})"

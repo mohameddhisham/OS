@@ -650,7 +650,10 @@ def select_output_columns(df):
         return df
 
 
-def process_list_file(input_file, out_base, exclude, fmt, valid_zips, preloaded=None, list_name=None):
+def process_list_file(
+    input_file, out_base, exclude, fmt, valid_zips,
+    preloaded=None, list_name=None, remove_pa=False, remove_tx=False
+):
     file_name = os.path.basename(input_file) if input_file is not None else "combined_lists"
     list_name = extract_list_id(list_name) if list_name else extract_list_id(file_name)
     print(f"\n{'=' * 60}\nProcessing: {file_name} -> Output as: {list_name}\n{'=' * 60}")
@@ -728,33 +731,56 @@ def process_list_file(input_file, out_base, exclude, fmt, valid_zips, preloaded=
 
         combined = pd.concat([normal.drop(columns=["status"]), aa.drop(columns=["status"]),
                               new.drop(columns=["status"])], ignore_index=True)
-        pa = combined[combined["state"] == "PA"].copy()
-        no_pa = combined[combined["state"] != "PA"].copy()
-        print(f"Total records before PA removal: {len(combined)}")
-        print(f"PA records removed: {len(pa)}")
-        print(f"Records after PA removal: {len(no_pa)}")
-        counts["PA"] = len(pa)
 
-        # Save PA file with selected columns
-        if not pa.empty:
-            pa_output = select_output_columns(pa)
-            frames["PA"] = pa_output
-            pa_output.to_csv(list_dir / f"{list_name}_PA.csv", index=False, encoding="utf-8")
-            print(f"Saved PA records to: {list_name}_PA.csv")
+        # Optional PA / TX removal (kept in original final CSV by default)
+        working = combined.copy()
+        removed_states = []
+        if remove_pa:
+            removed_states.append("PA")
+        if remove_tx:
+            removed_states.append("TX")
 
-        # Deduplication (needs phone_number column - use full no_pa data)
-        no_pa["clean_phone"] = clean_phone_re(no_pa["phone_number"])
-        is_dup = no_pa["clean_phone"].isin(exclude)
-        is_short = no_pa["clean_phone"].str.len() < 10
-        dup = no_pa[is_dup | is_short]
-        filtered = no_pa[~(is_dup | is_short)].drop(columns=["clean_phone"]).copy()
+        print(f"Total recyclable records: {len(working)}")
+        for st_code in ("PA", "TX"):
+            counts[st_code] = 0
+
+        if "state" in working.columns:
+            for st_code in removed_states:
+                st_df = working[working["state"] == st_code].copy()
+                working = working[working["state"] != st_code].copy()
+                counts[st_code] = len(st_df)
+                print(f"{st_code} records removed: {len(st_df)}")
+                if not st_df.empty:
+                    st_output = select_output_columns(st_df)
+                    frames[st_code] = st_output
+                    st_output.to_csv(list_dir / f"{list_name}_{st_code}.csv", index=False, encoding="utf-8")
+                    print(f"Saved {st_code} records to: {list_name}_{st_code}.csv")
+        elif removed_states:
+            print(f"Warning: STATE column not found; skipping removal of {', '.join(removed_states)}.")
+
+        if removed_states:
+            print(f"Records after {', '.join(removed_states)} removal: {len(working)}")
+        else:
+            print("PA and TX kept in final file (default).")
+
+        # Deduplication (remove CRM/AM/DNC matches, short phones, and internal duplicates)
+        working["clean_phone"] = clean_phone_re(working["phone_number"])
+        is_excl = working["clean_phone"].isin(exclude)
+        is_short = working["clean_phone"].str.len() < 10
+        is_internal_dup = (~(is_excl | is_short)) & working["clean_phone"].duplicated(keep="first")
+        dup = working[is_excl | is_short | is_internal_dup]
+        filtered = working[~(is_excl | is_short | is_internal_dup)].drop(columns=["clean_phone"]).copy()
         print(f"Filtered data (before ZIP validation): {len(filtered)} records")
-        print(f"Removed as duplicate/fake/DNC: {len(dup)} records (NOT SAVED)")
+        print(
+            f"Removed as duplicate/fake/DNC: {len(dup)} records "
+            f"(CRM/AM/DNC/short: {int((is_excl | is_short).sum())}, internal dups: {int(is_internal_dup.sum())}) (NOT SAVED)"
+        )
 
-        # Save original data with selected columns (from no_pa - includes duplicates)
-        no_pa_output = select_output_columns(no_pa)
-        no_pa_output.to_csv(list_dir / f"{list_name}.csv", index=False, encoding="utf-8")
-        print(f"Saved original data (normal + AA + NEW, no PA): {len(no_pa_output)} records")
+        # Save deduplicated data with selected columns to {list_name}.csv
+        clean_list_output = select_output_columns(filtered)
+        clean_list_output.to_csv(list_dir / f"{list_name}.csv", index=False, encoding="utf-8")
+        state_note = f"no {'/'.join(removed_states)}, " if removed_states else ""
+        print(f"Saved deduplicated data (normal + AA + NEW, {state_note}no duplicates): {len(clean_list_output)} records")
 
         if valid_zips and not filtered.empty:
             print("Validating ZIP codes...")
@@ -772,7 +798,7 @@ def process_list_file(input_file, out_base, exclude, fmt, valid_zips, preloaded=
         print("Selecting required columns for final output...")
         filtered_output = select_output_columns(filtered)
         filtered_output.to_csv(list_dir / f"{list_name}_filtersZIP.csv", index=False, encoding="utf-8")
-        print(f"Saved filtersZIP data (AA + NEW + normal, valid ZIP, no PA, no DNC): {len(filtered_output)} records")
+        print(f"Saved filtersZIP data (AA + NEW + normal, valid ZIP, {state_note}no DNC/duplicates): {len(filtered_output)} records")
 
         if not filtered_output.empty:
             split_by_state(filtered_output, split_dir, list_name, fmt)
@@ -861,7 +887,11 @@ def run_re(a, out):
 
     files = sorted(a["lists"], key=lambda p: p.name)
     combine = bool(a.get("combine"))
+    remove_pa = bool(a.get("remove_pa", False))
+    remove_tx = bool(a.get("remove_tx", False))
     print(f"\nFound {len(files)} files to process")
+    print(f" -> Remove PA into separate file: {'YES' if remove_pa else 'NO (kept in final CSV)'}")
+    print(f" -> Remove TX into separate file: {'YES' if remove_tx else 'NO (kept in final CSV)'}")
     if combine:
         print(" -> Combine mode ON: merging all list files into one list")
 
@@ -880,12 +910,15 @@ def run_re(a, out):
         jobs = [(f, None, safe_name(Path(f.name).stem)) for f in files]
 
     ok_n = fail_n = 0
-    totals = {"AA": 0, "AM": 0, "NEW": 0, "CALLBK": 0, "DNC": 0, "U": 0, "PA": 0}
-    all_special = {"AM": [], "DNC": [], "U": [], "PA": []}
+    totals = {"AA": 0, "AM": 0, "NEW": 0, "CALLBK": 0, "DNC": 0, "U": 0, "PA": 0, "TX": 0}
+    all_special = {"AM": [], "DNC": [], "U": [], "PA": [], "TX": []}
     all_new_dnc, ids = set(), []
     for f, preloaded, lname in jobs:
-        ok, counts, frames, list_id, new_dnc = process_list_file(f, out, exclude, fmt, valid_zips,
-                                                                 preloaded=preloaded, list_name=lname)
+        ok, counts, frames, list_id, new_dnc = process_list_file(
+            f, out, exclude, fmt, valid_zips,
+            preloaded=preloaded, list_name=lname,
+            remove_pa=remove_pa, remove_tx=remove_tx,
+        )
         if ok:
             ok_n += 1
             ids.append(list_id)
@@ -897,7 +930,7 @@ def run_re(a, out):
         else:
             fail_n += 1
 
-    for k in ("AM", "DNC", "U", "PA"):
+    for k in ("AM", "DNC", "U", "PA", "TX"):
         if all_special[k]:
             merged = pd.concat(all_special[k], ignore_index=True)
             merged.to_csv(out / f"ALL_{k}_RECORDS.csv", index=False, encoding="utf-8")
@@ -1908,8 +1941,9 @@ TOOLS = {
         ]),
     "re": dict(
         title="RE Pipeline",
-        desc="Processes list .txt files: filters statuses, separates AM, DNC, U (Underage) and PA (bad state), removes duplicates, "
-             "validates ZIP codes and splits by state. New DNC and Underage numbers are saved in an updated DNC file.",
+        desc="Processes list .txt files: filters statuses, separates AM, DNC and U (Underage), removes duplicates (including from {listname}.csv), "
+             "optionally separates PA and/or TX into their own files (both kept by default), validates ZIP codes and splits by state. "
+             "New DNC and Underage numbers are saved in an updated DNC file.",
         fn=run_re,
         fields=[
             dict(name="lists", label="List files (.txt, select several)", kind="files", accept=".txt"),
@@ -1917,6 +1951,12 @@ TOOLS = {
                  default=False,
                  hint="Checked: every selected list file is merged and processed as a single list. "
                       "Unchecked: each list file is processed separately."),
+            dict(name="remove_pa", label="Remove PA state into separate file", kind="check",
+                 default=False,
+                 hint="Unchecked (default): PA stays in the final CSV. Checked: PA is removed and saved to {list_name}_PA.csv / ALL_PA_RECORDS.csv."),
+            dict(name="remove_tx", label="Remove TX state into separate file", kind="check",
+                 default=False,
+                 hint="Unchecked (default): TX stays in the final CSV. Checked: TX is removed and saved to {list_name}_TX.csv / ALL_TX_RECORDS.csv."),
             dict(name="crm", label="CRM file (.csv / .xlsx / .xls / .xlsm)", kind="file", accept=CSV_XLSX),
             dict(name="am_txt", label="Answer Machine Calls (.txt)", kind="file", accept=".txt,.csv"),
             dict(name="am_excel", label="Answer Machine Calls (Excel)", kind="file", accept=".xlsx,.xls",

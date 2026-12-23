@@ -365,14 +365,17 @@ def run_remove(a, out):
         # Don't raise - continue without CRM filtering
 
     print(" -> Loading Answer Machine TXT...")
-    try:
-        am = pd.read_csv(a["am_txt"], header=None, names=["AM_PHONE"], dtype=str,
-                         encoding="ISO-8859-1", low_memory=False)
-        exclude.update(clean_phone_last10(am["AM_PHONE"]).tolist())
-        del am
-    except Exception as e:
-        print(f"  -> ERROR loading Answer Machine TXT: {type(e).__name__}: {e}")
-        raise
+    if a.get("am_txt"):
+        try:
+            am = pd.read_csv(a["am_txt"], header=None, names=["AM_PHONE"], dtype=str,
+                             encoding="ISO-8859-1", low_memory=False)
+            exclude.update(clean_phone_last10(am["AM_PHONE"]).tolist())
+            del am
+        except Exception as e:
+            print(f"  -> ERROR loading Answer Machine TXT: {type(e).__name__}: {e}")
+            raise
+    else:
+        print("  -> Answer Machine TXT not provided (skipped).")
 
     print(" -> Loading Answer Machine Excel...")
     try:
@@ -837,15 +840,18 @@ def run_re(a, out):
         print(f"  -> To fix: Open the file in Excel and save it as .xlsx format, then try again.")
         # Don't raise - continue without CRM filtering
 
-    try:
-        am_txt = pd.read_csv(a["am_txt"], header=None, names=["AM_PHONE"], dtype=str, low_memory=False)
-        print(f"  -> Loaded Answer Machine TXT: {len(am_txt)} records")
-        exclude.update(clean_phone_re(am_txt["AM_PHONE"]))
-        del am_txt
-    except Exception as e:
-        print(f"  -> ERROR loading Answer Machine TXT: {type(e).__name__}: {e}")
-        print(f"  -> File path: {a['am_txt']}")
-        raise
+    if a.get("am_txt"):
+        try:
+            am_txt = pd.read_csv(a["am_txt"], header=None, names=["AM_PHONE"], dtype=str, low_memory=False)
+            print(f"  -> Loaded Answer Machine TXT: {len(am_txt)} records")
+            exclude.update(clean_phone_re(am_txt["AM_PHONE"]))
+            del am_txt
+        except Exception as e:
+            print(f"  -> ERROR loading Answer Machine TXT: {type(e).__name__}: {e}")
+            print(f"  -> File path: {a['am_txt']}")
+            raise
+    else:
+        print("  -> Answer Machine TXT not provided (skipped).")
 
     try:
         am_xl = read_file(a["am_excel"], dtype=str)
@@ -964,7 +970,7 @@ def run_re(a, out):
 # =====================================================================
 # Dual CRM Recycle Pipeline
 # =====================================================================
-DUAL_CRM_RECYCLE_VERSION = 2
+DUAL_CRM_RECYCLE_VERSION = 3
 
 US_STATE_NAME_TO_CODE = {
     "ALABAMA": "AL", "ALASKA": "AK", "ARIZONA": "AZ", "ARKANSAS": "AR",
@@ -1088,6 +1094,7 @@ def process_list_file_dual_crm(
     seen_phones=None,
     preloaded=None,
     list_name=None,
+    include_aa=False,
 ):
     """Process one list file against dual CRMs, list DNC/U dispositions, optional state filter, and duplicate checks."""
     file_name = os.path.basename(str(input_file)) if input_file is not None else "combined_lists"
@@ -1159,10 +1166,13 @@ def process_list_file_dual_crm(
                 new_dnc.update(found_u)
                 print(f"Found {len(found_u)} Underage phones in this file")
 
-            combined = pd.concat(
-                [normal.drop(columns=["status"]), aa.drop(columns=["status"]), new.drop(columns=["status"])],
-                ignore_index=True,
-            )
+            parts_to_combine = [normal.drop(columns=["status"]), new.drop(columns=["status"])]
+            if include_aa:
+                parts_to_combine.insert(1, aa.drop(columns=["status"]))
+                print(f"AA records INCLUDED in recyclable pool: {len(aa)}")
+            else:
+                print(f"AA records EXCLUDED (default): {len(aa)} records skipped")
+            combined = pd.concat(parts_to_combine, ignore_index=True)
         else:
             print("Warning: No status column detected — processing all rows as recyclable leads")
             combined = df.copy()
@@ -1457,6 +1467,8 @@ def run_re_dual_crm(a, out):
     allowed_states = [str(s).strip().upper() for s in (a.get("allowed_states") or []) if str(s).strip()]
     remove_list_dups = bool(a.get("remove_list_dups", True))
     save_duplicates_report = bool(a.get("save_duplicates_report", True))
+    include_aa = bool(a.get("include_aa", False))
+    print(f"Include AA records: {'YES' if include_aa else 'NO (excluded by default)'}")
 
     if allowed_states:
         print(f"State Filter: Keeping ONLY {', '.join(sorted(set(allowed_states)))}")
@@ -1521,6 +1533,7 @@ def run_re_dual_crm(a, out):
             seen_phones=seen_phones,
             preloaded=preloaded,
             list_name=lname,
+            include_aa=include_aa,
         )
         if ok:
             ok_n += 1
@@ -1939,7 +1952,7 @@ TOOLS = {
                  hint="Checked: every selected order file is merged and processed as a single list. "
                       "Unchecked: each order file is processed separately."),
             dict(name="crm", label="CRM file (.csv / .xlsx / .xls / .xlsm)", kind="file", accept=CSV_XLSX),
-            dict(name="am_txt", label="Answer Machine Calls (.txt)", kind="file", accept=".txt,.csv"),
+            dict(name="am_txt", label="Answer Machine Calls (.txt)", kind="file", accept=".txt,.csv", optional=True),
             dict(name="am_excel", label="Answer Machine Calls (Excel)", kind="file", accept=CSV_XLSX,
                  default=str(Path(__file__).parent / "filles" / "Answer Machine Calls.xlsx")),
             dict(name="dnc", label="DNC list", kind="file", accept=CSV_XLSX,
@@ -1970,7 +1983,7 @@ TOOLS = {
                  default=False,
                  hint="Unchecked (default): TX stays in the final CSV. Checked: TX is removed and saved to {list_name}_TX.csv / ALL_TX_RECORDS.csv."),
             dict(name="crm", label="CRM file (.csv / .xlsx / .xls / .xlsm)", kind="file", accept=CSV_XLSX),
-            dict(name="am_txt", label="Answer Machine Calls (.txt)", kind="file", accept=".txt,.csv"),
+            dict(name="am_txt", label="Answer Machine Calls (.txt)", kind="file", accept=".txt,.csv", optional=True),
             dict(name="am_excel", label="Answer Machine Calls (Excel)", kind="file", accept=".xlsx,.xls",
                  default=str(Path(__file__).parent / "filles" / "Answer Machine Calls.xlsx")),
             dict(name="zip_file", label="ZIP targeting file (.csv)", kind="file", accept=".csv",

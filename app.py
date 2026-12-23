@@ -97,6 +97,8 @@ def process(key, spec, values):
                         args[f["name"]] = default_path
                     else:
                         raise ValueError(f"Default file not found: {default_path}")
+                elif f.get("optional"):
+                    args[f["name"]] = None
                 else:
                     raise ValueError(f"Missing required file: {f['label']}")
             else:  # kind == "files" (multiple files)
@@ -214,8 +216,9 @@ if page == "Data Tools":
                                     key=wid
                                 )
                         else:
+                            label = f"{f['label']} (optional)" if f.get("optional") else f["label"]
                             values[f["name"]] = st.file_uploader(
-                                f["label"], 
+                                label, 
                                 type=types, 
                                 accept_multiple_files=(f["kind"] == "files"), 
                                 key=wid
@@ -227,8 +230,8 @@ if page == "Data Tools":
                 missing = []
                 for f in spec["fields"]:
                     if f["kind"] not in ("text", "check"):
-                        if f["kind"] == "file" and f.get("default"):
-                            # Has default, so it's not required to upload
+                        if f["kind"] == "file" and (f.get("default") or f.get("optional")):
+                            # Has default or is optional, so it's not required to upload
                             continue
                         if not values[f["name"]]:
                             missing.append(f["label"])

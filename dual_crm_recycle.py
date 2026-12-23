@@ -11,7 +11,7 @@ import streamlit as st
 
 import tools as _tools
 
-if getattr(_tools, "DUAL_CRM_RECYCLE_VERSION", 0) < 2 or not all(
+if getattr(_tools, "DUAL_CRM_RECYCLE_VERSION", 0) < 3 or not all(
     hasattr(_tools, _name)
     for _name in ("US_STATE_CODES", "run_callable_with_log", "run_re_dual_crm", "safe_name")
 ):
@@ -207,6 +207,12 @@ def show_dual_crm_recycle_page():
         key="dcr_states",
         help="If you pick one or more states, ONLY records from those states are kept. Leave empty to keep all states (PA is separated into its own file).",
     )
+    include_aa = st.checkbox(
+        "Include AA records",
+        value=False,
+        key="dcr_include_aa",
+        help="Unchecked (default): AA records are excluded from the output. Checked: AA records are included with normal and NEW leads.",
+    )
     remove_list_dups = st.checkbox(
         "Check and remove duplicate phone numbers within & across lists",
         value=True,
@@ -300,6 +306,7 @@ def show_dual_crm_recycle_page():
                         "am_excel": am_xl_path,
                         "dnc": dnc_path,
                         "allowed_states": list(allowed_states),
+                        "include_aa": bool(include_aa),
                         "remove_list_dups": bool(remove_list_dups),
                         "save_duplicates_report": bool(save_dups_report),
                         "name_format": (name_format or "{}.csv").strip(),

@@ -652,7 +652,7 @@ def select_output_columns(df):
 
 def process_list_file(
     input_file, out_base, exclude, fmt, valid_zips,
-    preloaded=None, list_name=None, remove_pa=False, remove_tx=False
+    preloaded=None, list_name=None, remove_pa=False, remove_tx=False, include_aa=False
 ):
     file_name = os.path.basename(input_file) if input_file is not None else "combined_lists"
     list_name = extract_list_id(list_name) if list_name else extract_list_id(file_name)
@@ -729,8 +729,13 @@ def process_list_file(
             new_dnc.update(found_u)
             print(f"Found {len(found_u)} Underage phones in this file")
 
-        combined = pd.concat([normal.drop(columns=["status"]), aa.drop(columns=["status"]),
-                              new.drop(columns=["status"])], ignore_index=True)
+        parts_to_combine = [normal.drop(columns=["status"]), new.drop(columns=["status"])]
+        if include_aa:
+            parts_to_combine.insert(1, aa.drop(columns=["status"]))
+            print(f"AA records INCLUDED in recyclable pool: {len(aa)}")
+        else:
+            print(f"AA records EXCLUDED (default): {len(aa)} records skipped")
+        combined = pd.concat(parts_to_combine, ignore_index=True)
 
         # Optional PA / TX removal (kept in original final CSV by default)
         working = combined.copy()
@@ -780,7 +785,8 @@ def process_list_file(
         clean_list_output = select_output_columns(filtered)
         clean_list_output.to_csv(list_dir / f"{list_name}.csv", index=False, encoding="utf-8")
         state_note = f"no {'/'.join(removed_states)}, " if removed_states else ""
-        print(f"Saved deduplicated data (normal + AA + NEW, {state_note}no duplicates): {len(clean_list_output)} records")
+        pool_note = "normal + AA + NEW" if include_aa else "normal + NEW (no AA)"
+        print(f"Saved deduplicated data ({pool_note}, {state_note}no duplicates): {len(clean_list_output)} records")
 
         if valid_zips and not filtered.empty:
             print("Validating ZIP codes...")
@@ -889,7 +895,9 @@ def run_re(a, out):
     combine = bool(a.get("combine"))
     remove_pa = bool(a.get("remove_pa", False))
     remove_tx = bool(a.get("remove_tx", False))
+    include_aa = bool(a.get("include_aa", False))
     print(f"\nFound {len(files)} files to process")
+    print(f" -> Include AA records: {'YES' if include_aa else 'NO (excluded by default)'}")
     print(f" -> Remove PA into separate file: {'YES' if remove_pa else 'NO (kept in final CSV)'}")
     print(f" -> Remove TX into separate file: {'YES' if remove_tx else 'NO (kept in final CSV)'}")
     if combine:
@@ -917,7 +925,7 @@ def run_re(a, out):
         ok, counts, frames, list_id, new_dnc = process_list_file(
             f, out, exclude, fmt, valid_zips,
             preloaded=preloaded, list_name=lname,
-            remove_pa=remove_pa, remove_tx=remove_tx,
+            remove_pa=remove_pa, remove_tx=remove_tx, include_aa=include_aa,
         )
         if ok:
             ok_n += 1
@@ -1951,6 +1959,10 @@ TOOLS = {
                  default=False,
                  hint="Checked: every selected list file is merged and processed as a single list. "
                       "Unchecked: each list file is processed separately."),
+            dict(name="include_aa", label="Include AA records", kind="check",
+                 default=False,
+                 hint="Unchecked (default): AA records are excluded from the output. "
+                      "Checked: AA records are included with normal and NEW leads."),
             dict(name="remove_pa", label="Remove PA state into separate file", kind="check",
                  default=False,
                  hint="Unchecked (default): PA stays in the final CSV. Checked: PA is removed and saved to {list_name}_PA.csv / ALL_PA_RECORDS.csv."),

@@ -72,9 +72,11 @@ def process(key, spec, values):
                 args[f["name"]] = bool(v)
                 continue
             
-            # Check if user uploaded a file, otherwise use default path
+            # Check if user uploaded a file, skipped it, or wants the default path
             if f["kind"] == "file":
-                if v is not None:
+                if v == "__SKIP__":
+                    args[f["name"]] = None
+                elif v is not None:
                     # User uploaded a file
                     folder = tmp / "in" / f["name"]
                     folder.mkdir(parents=True, exist_ok=True)
@@ -198,8 +200,19 @@ if page == "Data Tools":
                     else:
                         types = [e.strip().lstrip(".") for e in f["accept"].split(",") if e.strip()]
                         
+                        # For optional single file uploads, add a Skip checkbox
+                        skip_filter = False
+                        if f["kind"] == "file" and f.get("optional"):
+                            skip_filter = st.checkbox(
+                                f"Skip {f['label']} (don't upload / disable filter)",
+                                value=False,
+                                key=f"skip_{wid}",
+                            )
+                        if skip_filter:
+                            st.caption(f"Skipped: {f['label']}")
+                            values[f["name"]] = "__SKIP__"
                         # For single file uploads with default path, add checkbox to use default
-                        if f["kind"] == "file" and f.get("default"):
+                        elif f["kind"] == "file" and f.get("default"):
                             default_path = Path(f["default"])
                             use_default = st.checkbox(
                                 f"Use default file: {default_path.name}", 
@@ -230,8 +243,8 @@ if page == "Data Tools":
                 missing = []
                 for f in spec["fields"]:
                     if f["kind"] not in ("text", "check"):
-                        if f["kind"] == "file" and (f.get("default") or f.get("optional")):
-                            # Has default or is optional, so it's not required to upload
+                        if f["kind"] == "file" and (f.get("default") or f.get("optional") or values[f["name"]] == "__SKIP__"):
+                            # Has default, is optional, or explicitly skipped
                             continue
                         if not values[f["name"]]:
                             missing.append(f["label"])

@@ -378,21 +378,28 @@ def run_remove(a, out):
         print("  -> Answer Machine TXT not provided (skipped).")
 
     print(" -> Loading Answer Machine Excel...")
-    try:
-        exclude.update(read_phone_set(a["am_excel"]))
-    except Exception as e:
-        print(f"  -> ERROR loading Answer Machine Excel: {type(e).__name__}: {e}")
-        raise
+    if a.get("am_excel"):
+        try:
+            exclude.update(read_phone_set(a["am_excel"]))
+        except Exception as e:
+            print(f"  -> ERROR loading Answer Machine Excel: {type(e).__name__}: {e}")
+            raise
+    else:
+        print("  -> Answer Machine Excel not provided (skipped).")
 
     print(" -> Loading DNC list...")
-    try:
-        dnc_phones = read_phone_set(a["dnc"])
-        exclude.update(dnc_phones)
-        print(f" -> DNC numbers loaded: {len(dnc_phones):,}")
+    if a.get("dnc"):
+        try:
+            dnc_phones = read_phone_set(a["dnc"])
+            exclude.update(dnc_phones)
+            print(f" -> DNC numbers loaded: {len(dnc_phones):,}")
+            print(f" -> Total excluded numbers: {len(exclude):,}")
+        except Exception as e:
+            print(f"  -> ERROR loading DNC list: {type(e).__name__}: {e}")
+            raise
+    else:
+        print("  -> DNC list not provided (skipped).")
         print(f" -> Total excluded numbers: {len(exclude):,}")
-    except Exception as e:
-        print(f"  -> ERROR loading DNC list: {type(e).__name__}: {e}")
-        raise
 
     # Handle multiple order files
     files = sorted(a["orders"], key=lambda p: p.name)
@@ -574,7 +581,11 @@ def run_remove(a, out):
     # Update DNC file with new DNC phones found across all files
     if all_new_dnc_phones:
         print(f"\n--- Updating DNC File ---")
-        update_dnc_file(a["dnc"], all_new_dnc_phones, out / "DNC_updated.xlsx")
+        if a.get("dnc"):
+            update_dnc_file(a["dnc"], all_new_dnc_phones, out / "DNC_updated.xlsx")
+        else:
+            pd.DataFrame({"DNCList": sorted(all_new_dnc_phones)}).to_excel(out / "DNC_new_found.xlsx", index=False)
+            print(f"Saved new DNC phones to DNC_new_found.xlsx ({len(all_new_dnc_phones):,} phones)")
     else:
         print(f"\n--- DNC Update ---")
         print("No new DNC phones found across all files")
@@ -853,49 +864,59 @@ def run_re(a, out):
     else:
         print("  -> Answer Machine TXT not provided (skipped).")
 
-    try:
-        am_xl = read_file(a["am_excel"], dtype=str)
-        am_xl_phone_col = find_phone_column(am_xl)
-        print(f"  -> Loaded Answer Machine Excel: {len(am_xl)} records (phone column: {am_xl_phone_col})")
-        exclude.update(clean_phone_re(am_xl[am_xl_phone_col]))
-        del am_xl
-    except Exception as e:
-        print(f"  -> ERROR loading Answer Machine Excel: {type(e).__name__}: {e}")
-        print(f"  -> File path: {a['am_excel']}")
-        print(f"  -> TIP: The Excel file may be corrupted. Try opening it in Excel and saving it again.")
-        raise
+    if a.get("am_excel"):
+        try:
+            am_xl = read_file(a["am_excel"], dtype=str)
+            am_xl_phone_col = find_phone_column(am_xl)
+            print(f"  -> Loaded Answer Machine Excel: {len(am_xl)} records (phone column: {am_xl_phone_col})")
+            exclude.update(clean_phone_re(am_xl[am_xl_phone_col]))
+            del am_xl
+        except Exception as e:
+            print(f"  -> ERROR loading Answer Machine Excel: {type(e).__name__}: {e}")
+            print(f"  -> File path: {a['am_excel']}")
+            print(f"  -> TIP: The Excel file may be corrupted. Try opening it in Excel and saving it again.")
+            raise
+    else:
+        print("  -> Answer Machine Excel not provided (skipped).")
 
-    try:
-        dnc = read_file(a["dnc"], dtype=str)
-        print(f"  -> Loaded DNC file: {len(dnc)} records")
-        dnc_phones = clean_phone_re(dnc.iloc[:, 0])
-        exclude.update(set(dnc_phones))
-        print(f"  -> Added {len(dnc_phones)} DNC phones to exclusion set")
-        del dnc
-    except Exception as e:
-        print(f"  -> ERROR loading DNC file: {type(e).__name__}: {e}")
-        print(f"  -> File path: {a['dnc']}")
-        print(f"  -> TIP: The Excel file may be corrupted. Try opening it in Excel and saving it again.")
-        raise
+    if a.get("dnc"):
+        try:
+            dnc = read_file(a["dnc"], dtype=str)
+            print(f"  -> Loaded DNC file: {len(dnc)} records")
+            dnc_phones = clean_phone_re(dnc.iloc[:, 0])
+            exclude.update(set(dnc_phones))
+            print(f"  -> Added {len(dnc_phones)} DNC phones to exclusion set")
+            del dnc
+        except Exception as e:
+            print(f"  -> ERROR loading DNC file: {type(e).__name__}: {e}")
+            print(f"  -> File path: {a['dnc']}")
+            print(f"  -> TIP: The Excel file may be corrupted. Try opening it in Excel and saving it again.")
+            raise
+    else:
+        print("  -> DNC file not provided (skipped).")
     print(f"Building exclusion phone set... total exclusion phones: {len(exclude)}")
 
-    print("Loading valid ZIP codes...")
-    try:
-        zdf = pd.read_csv(a["zip_file"], dtype=str)
-        # Find ZIP column
-        zip_col = None
-        for col in zdf.columns:
-            if "zip" in str(col).lower():
-                zip_col = col
-                break
-        if zip_col is None:
-            zip_col = zdf.columns[0]
-            print(f"  -> Warning: No ZIP column found, using first column: {zip_col}")
-        valid_zips = set(zdf[zip_col].astype(str).str.strip())
-        print(f"  -> Loaded {len(valid_zips):,} valid ZIP codes (column: {zip_col})")
-    except Exception as e:
-        print(f"  -> Error loading ZIP validation file: {e}")
-        valid_zips = set()
+    valid_zips = set()
+    if a.get("zip_file"):
+        print("Loading valid ZIP codes...")
+        try:
+            zdf = pd.read_csv(a["zip_file"], dtype=str)
+            # Find ZIP column
+            zip_col = None
+            for col in zdf.columns:
+                if "zip" in str(col).lower():
+                    zip_col = col
+                    break
+            if zip_col is None:
+                zip_col = zdf.columns[0]
+                print(f"  -> Warning: No ZIP column found, using first column: {zip_col}")
+            valid_zips = set(zdf[zip_col].astype(str).str.strip())
+            print(f"  -> Loaded {len(valid_zips):,} valid ZIP codes (column: {zip_col})")
+        except Exception as e:
+            print(f"  -> Error loading ZIP validation file: {e}")
+            valid_zips = set()
+    else:
+        print("ZIP targeting file not provided (ZIP validation skipped).")
 
     files = sorted(a["lists"], key=lambda p: p.name)
     combine = bool(a.get("combine"))
@@ -959,7 +980,11 @@ def run_re(a, out):
     # Update DNC file with new DNC phones found across all files
     if all_new_dnc:
         print(f"\n--- Updating DNC File ---")
-        update_dnc_file(a["dnc"], all_new_dnc, out / "DNC_updated.xlsx")
+        if a.get("dnc"):
+            update_dnc_file(a["dnc"], all_new_dnc, out / "DNC_updated.xlsx")
+        else:
+            pd.DataFrame({"DNCList": sorted(all_new_dnc)}).to_excel(out / "DNC_new_found.xlsx", index=False)
+            print(f"Saved new DNC phones to DNC_new_found.xlsx ({len(all_new_dnc):,} phones)")
     else:
         print(f"\n--- DNC Update ---")
         print("No new DNC phones found across all files")
